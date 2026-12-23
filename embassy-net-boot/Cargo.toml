@@ -1,0 +1,59 @@
+[package]
+name = "embassy-net-boot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Tathar/embassy-net-boot"
+description = "no_std network bootloader with OTA firmware update and defmt logging over UDP for Embassy-based embedded systems"
+keywords = ["embedded", "bootloader", "ota", "no-std", "embassy"]
+categories = ["embedded", "no-std", "network-programming", "asynchronous"]
+readme = "README.md"
+
+[features]
+default = ["ota", "udp-log", "secure"]
+
+# Reliable ordered transport + OTA update via embassy-boot.
+# Embeds embassy-futures for periodic yields of verification loops
+# (global CRC and signature): a flash page read can complete before its
+# first poll and guarantees no return to the executor.
+ota = ["dep:embassy-futures"]
+# Anti-duplicate verification of the active firmware before any Data.
+# Requires ota and the __BL_NET_START/__BL_NET_LEN symbols in the firmware's
+# memory.x.
+check = []
+# defmt logs sent as numbered UDP (without ACK) to the client
+udp-log = ["dep:defmt"]
+# Internal logs of the crate itself (defmt)
+defmt = ["dep:defmt"]
+# Security: Ed25519 signature verification of the firmware before validation.
+# Uses ed25519-salty directly (reduced flash/RAM footprint vs ed25519-dalek):
+# verification is implemented in `FirmwareUpdater::mark_valid_secure`
+# (SHA-512 digest re-read from the DFU page by page via `read_dfu`, buffer
+# sized by the generic const `VERIFY_READ` = flash read page, then salty
+# verify and `mark_updated`). The `_verify` feature of embassy-boot is NOT
+# enabled: it would remove `FirmwareUpdater::mark_updated` and impose its
+# 2-byte-at-a-time read loop. The DFU partition must be wrapped in
+# `ReadAlignedFlash` for non-aligned tail reads (embassy-rp Async:
+# READ_SIZE = 4). Enabled by default; disabling it (default-features = false)
+# assumes a trusted network (see prompt.md "Security").
+secure = ["dep:salty"]
+
+[dependencies]
+spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
+critical-section = { version = "1.2", default-features = false }
+static_cell = { version = "2.1.1" }
+bitflags = "2.13.2"
+serde = { version = "1.0.229", default-features = false, optional = true, features = ["derive"] }
+postcard = { version = "1.2.0", optional = true}
+embedded-io-async = { version = "0.7.0", features = ["defmt"] }
+heapless = { version = "0.9", features = ["defmt"] }
+embedded-storage = { version =  "0.3" }
+embedded-storage-async = "0.4"
+crc32fast = { version = "1.4", default-features = false }
+byteorder = { version = "1.5", default-features = false }
+embassy-net = { version = "0.9.1", default-features = false, features = ["udp", "proto-ipv4", "medium-ip"] }
+embassy-time = { version = "0.5", default-features = false }
+embassy-boot = { version = "0.7", default-features = false }
+embassy-futures = { version = "0.1", default-features = false, optional = true }
+salty = { version = "0.3", default-features = false, optional = true}
+defmt = { version = "1.0", optional = true }

@@ -1,0 +1,40 @@
+[package]
+name = "embassy-net-boot-tools"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Tathar/embassy-net-boot"
+description = "PC-side tools for embassy-net-boot: OTA firmware flashing, defmt log decoding, and Ed25519 signing over UDP"
+keywords = ["embedded", "ota", "bootloader", "logging", "cli"]
+categories = ["command-line-utilities", "embedded", "development-tools"]
+readme = "README.md"
+
+[lib]
+name = "fw_flash_lib"
+path = "src/lib.rs"
+
+# Binary renamed `cargo-bl-net`: it is a cargo runner, invocable via
+# `cargo bl-net ...` (alias in .cargo/config.toml, or `cargo-bl-net` binary
+# in PATH, in which case cargo prefixes arguments with « bl-net »).
+[[bin]]
+name = "cargo-bl-net"
+path = "src/runner.rs"
+
+[dependencies]
+embassy-net-boot = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# CRC-32 IEEE identical to the embedded crate (crc32fast::hash).
+crc32fast = "1"
+# Ed25519 firmware signature (feature `secure` of embassy-net-boot) + key generation.
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+sha2 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+# Decoding of defmt 1.x frames received as logs (symbol table from the firmware ELF).
+defmt-decoder = "1"
+# Hexadecimal encoding/decoding (public keys, signatures).
+hex = "0.4"
+# CLI of the `dtf-bl-net-runner` binary.
+clap = { version = "4", features = ["derive"] }
+# Reading ELF segments to automatically convert executables to raw OTA images.
+object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "std"] }

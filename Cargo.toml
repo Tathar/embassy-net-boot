@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+
+members = [
+    "embassy-net-boot",
+    "embassy-net-boot-tools",
+]
+
+# `embassy-rp` ne compile que pour une cible ARM (thumbv8m.main-none-eabihf) :
+# les deux crates qui en dépendent sont exclus des commandes racine sur host
+# (`cargo check` / `cargo test`). Ils se buildent explicitement avec :
+#   cargo check -p dtf-embassy-rtc-scheduler-rp --target thumbv8m.main-none-eabihf
+# default-members = [
+#     "dtf-smart-home-lib",
+#     "embassy-async-onewire-bus-trait",
+#     "embassy-async-ds18b20",
+#     "embassy-async-onewire-bus",
+#     "dtf-embedded-rtc-async-traits",
+#     "dtf-date-time",
+#     "dtf-timestamp32",
+#     "dtf-embassy-rtc-scheduler",
+#     "dtf-store",
+#     "dtf-store-macro",
+#     "dtf-ebyte",
+#     "dtf-ha",
+#     "dtf-bl-net",
+#     "dtf-bl-net-tools"
+# ]
+
+[workspace.dependencies]
+embassy-net-boot = { path = "embassy-net-boot", version = "0.1.0" }
+dtf-embassy-rtc-scheduler = { path = "embassy-net-boot-tools", version = "0.1.0" }
