@@ -1,6 +1,6 @@
 [package]
 name = "embassy-net-boot-tools"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Tathar/embassy-net-boot"
@@ -21,7 +21,7 @@ name = "cargo-bl-net"
 path = "src/runner.rs"
 
 [dependencies]
-embassy-net-boot = { workspace = true }
+embassy-net-boot = { version = "0.1.0", path = "../embassy-net-boot", default-features = false}
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 # CRC-32 IEEE identical to the embedded crate (crc32fast::hash).
