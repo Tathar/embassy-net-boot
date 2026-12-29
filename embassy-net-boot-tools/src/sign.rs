@@ -11,6 +11,11 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
 use sha2::{Digest, Sha512};
 
+use embassy_net_boot::protocol::{
+    SESSION_CHALLENGE_SIZE, SESSION_MESSAGE_MAX, SESSION_SIGNATURE_SIZE,
+    encode_session_signature_message,
+};
+
 use crate::error::ClientError;
 
 /// Ed25519 key pair (private + public).
@@ -135,9 +140,48 @@ pub fn verify(vk: &VerifyingKey, data: &[u8], signature: &[u8; 64]) -> Result<()
         .map_err(|e| ClientError::Decode(format!("invalid signature: {e}")))
 }
 
+/// Sign a session challenge (challenge-response for session opening,
+/// `secure` mode of the firmware).
+///
+/// The signed message is the SHA-512 digest of `challenge || command_type`
+/// (see [`encode_session_signature_message`]), exactly what the firmware
+/// verifies with the public key compiled into the bootloader. The
+/// `command_type` identifies the request that triggered the challenge
+/// (`SESSION_LOGS_COMMAND_TYPE`, `SESSION_OTA_COMMAND_TYPE`, or the
+/// `RestartRequest` packet byte). The device identifier is deliberately
+/// NOT bound into the signature: a firmware compiled without the
+/// `device-id` feature ignores the identifier carried in request payloads
+/// and cannot know its length, so binding it would reject any client
+/// presenting an identifier (`BadSignature`). When the feature is enabled,
+/// the identifier is enforced by the firmware's payload check before the
+/// challenge is emitted.
+///
+/// # Parameters
+/// - `sk`: Ed25519 private key.
+/// - `challenge`: 32-byte challenge received in `SessionChallenge`.
+/// - `command_type`: command type byte of the original request.
+///
+/// # Return
+/// The 64-byte Ed25519 signature to send in the `SessionSignature` packet.
+pub fn sign_session_challenge(
+    sk: &SigningKey,
+    challenge: &[u8; SESSION_CHALLENGE_SIZE],
+    command_type: u8,
+) -> [u8; SESSION_SIGNATURE_SIZE] {
+    let mut buf = [0u8; SESSION_MESSAGE_MAX];
+    // Shared layout with the firmware (protocol module); the buffer is
+    // sized by SESSION_MESSAGE_MAX so the encoding cannot fail.
+    let message = encode_session_signature_message(&mut buf, challenge, command_type)
+        .expect("SESSION_MESSAGE_MAX buffer is always large enough");
+    // Same convention as the OTA `Fin` signature: the SHA-512 digest of the
+    // message is the Ed25519 signed message.
+    sign_bytes(sk, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use embassy_net_boot::protocol::{SESSION_LOGS_COMMAND_TYPE, SESSION_OTA_COMMAND_TYPE};
 
     #[test]
     fn signatures_match_embassy_sha512_verification() {
@@ -207,5 +251,32 @@ mod tests {
         let sig = sign_file(&kp.signing_key, &f).expect("sign");
         verify(&kp.verifying_key, b"firmware content", &sig).expect("verify");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_challenge_signature_verifies_like_firmware() {
+        // The firmware verifies the SHA-512 digest of
+        // `challenge || command_type` as the Ed25519 message: reproduce
+        // that here with `verify` (same digest convention). The message
+        // binds no device identifier.
+        let kp = generate_keypair();
+        let challenge = [0xAB; SESSION_CHALLENGE_SIZE];
+        for command_type in [0x50u8, SESSION_LOGS_COMMAND_TYPE, SESSION_OTA_COMMAND_TYPE] {
+            let sig = sign_session_challenge(&kp.signing_key, &challenge, command_type);
+            let mut buf = [0u8; SESSION_MESSAGE_MAX];
+            let message =
+                encode_session_signature_message(&mut buf, &challenge, command_type).expect("msg");
+            assert_eq!(message.len(), SESSION_CHALLENGE_SIZE + 1);
+            verify(&kp.verifying_key, message, &sig).expect("valid session signature");
+            // A signature for another challenge or command must not verify.
+            assert!(verify(&kp.verifying_key, b"other", &sig).is_err());
+            let other = encode_session_signature_message(
+                &mut buf,
+                &challenge,
+                command_type.wrapping_add(1),
+            )
+            .expect("msg");
+            assert!(verify(&kp.verifying_key, other, &sig).is_err());
+        }
     }
 }

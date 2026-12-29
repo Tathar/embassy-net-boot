@@ -6,12 +6,12 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use fw_flash_lib::crc32::crc32_ieee;
-use fw_flash_lib::protocol::OtaStatus;
-use fw_flash_lib::{BlNetClient, ClientError, ClientWarning};
+use embassy_net_boot_tools::crc32::crc32_ieee;
+use embassy_net_boot_tools::protocol::OtaStatus;
+use embassy_net_boot_tools::{BlNetClient, ClientError, ClientWarning};
 
 mod common;
-use common::{spawn_mock, test_fw, test_opts, MockConfig};
+use common::{MockConfig, spawn_mock, test_fw, test_opts};
 
 #[test]
 fn flash_nominal_multi_chunks() {
@@ -133,7 +133,7 @@ fn flash_progress_reports_acknowledged_bytes() {
     let mut client = BlNetClient::new(mock.addr).expect("client");
     let fw = test_fw(2500);
     let mut progress = Vec::new();
-    let mut on_log = |_frame: &fw_flash_lib::LogFrame| {};
+    let mut on_log = |_frame: &embassy_net_boot_tools::LogFrame| {};
     let report = client
         .flash_with_progress(
             &fw,
@@ -276,6 +276,31 @@ fn flash_resync_after_lost_ack() {
 }
 
 #[test]
+fn flash_lost_ack_recovered_by_board_reack() {
+    // Current firmware behavior: the Ok of chunk 1 is lost, the client
+    // retransmits seq 1, and the board re-emits the same Ok (duplicate of
+    // an already-written chunk) instead of a NACK. The client advances
+    // directly, without resync, and the firmware is written exactly once.
+    let mock = spawn_mock(MockConfig {
+        drop_ack_for: Some(1),
+        reack_duplicates: true,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let fw = test_fw(2500);
+    let report = client.flash(&fw, &test_opts()).expect("flash");
+    assert_eq!(report.chunks, 3);
+    assert!(report.retries >= 1, "the lost Ok forces a retransmission");
+    assert!(!report.fallback_used);
+    let out = mock.join();
+    assert!(out.fin_ok);
+    assert_eq!(out.received, fw, "no double write after re-ack");
+    // `acked` records first-time Ok emissions: the Ok of seq 1 was dropped
+    // by the mock, the re-ACK of the duplicate is not recorded again.
+    assert_eq!(out.acked, vec![0, 2, 3]);
+}
+
+#[test]
 fn flash_fallback_512_after_retries() {
     // First 3 sends lost -> after 3 retries, switch to 512 bytes.
     let mock = spawn_mock(MockConfig {
@@ -300,9 +325,11 @@ fn flash_resync_after_fallback_and_lost_ack() {
     // until late. The resync must use the accepted size (1024), not the
     // size of the retried emissions, otherwise every following write is
     // shifted and the final CRC fails.
-    // - drop_first_nacks = 2: the probe's NACK gets through (resync via probe).
-    // - drop_first_nacks = 4: the probes are lost too; a late NACK triggers
-    //   the resync on the frozen size history.
+    // With the `Probe` announcement, the duplicate probe (seq 0 below the
+    // expected 1) makes the board re-emit the Ok of the last accepted
+    // chunk: the PC detects the delayed Ok (`Probe::Accepted`) and advances
+    // at the frozen size (1024), for both drop counts. The `Unknown` path
+    // (probe unanswered) is covered by `flash_legacy_board_ignores_probe`.
     for drop_first_nacks in [2, 4] {
         let mock = spawn_mock(MockConfig {
             drop_ack_for: Some(0),
@@ -347,6 +374,64 @@ fn flash_fallback_shrink_resyncs_on_accepted_small_chunk() {
     assert_eq!(
         out.received, fw,
         "intact firmware when the shrunk chunk was the accepted one"
+    );
+}
+
+#[test]
+fn flash_stale_pre_probe_emission_rejected() {
+    // Regression (UDP reordering hazard): all the 1024 B emissions of chunk
+    // 0 are "lost", the fallback probe announces 512 B, and a stale pre-probe
+    // emission (1024 B) is delivered right after the probe NACK — the exact
+    // scenario that used to desynchronize the PC/board offsets. The board
+    // must reject the stale emission (SizeMismatch) thanks to the probe
+    // announcement: the firmware is reconstructed intact and the final CRC
+    // passes. Without the enforcement, the stale 1024 B chunk would be
+    // accepted while the PC records 512 B, corrupting every following write.
+    let mock = spawn_mock(MockConfig {
+        // The 3 emissions preceding the probe (initial + 2 retries) are lost.
+        drop_first_data: 3,
+        // A stale 1024 B emission is injected after the probe NACK.
+        replay_stale_after_probe: Some(1024),
+        // Current firmware behavior for duplicates (re-ack instead of NACK).
+        reack_duplicates: true,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let fw = test_fw(2500);
+    let report = client.flash(&fw, &test_opts()).expect("flash");
+    assert!(report.fallback_used, "fallback must have been used");
+    assert_eq!(report.chunks, 5, "512 * 4 + 452");
+    let out = mock.join();
+    assert!(out.fin_ok, "final CRC must pass");
+    assert_eq!(
+        out.received, fw,
+        "stale pre-probe emission rejected: intact firmware"
+    );
+}
+
+#[test]
+fn flash_legacy_board_ignores_probe_safe_degradation() {
+    // A legacy board (unknown `Probe` type, silently ignored) never answers
+    // the probe: the PC keeps the frozen size for the in-flight chunk
+    // (Unknown path) and only the following chunks use the fallback size.
+    // Safe degradation: the transfer succeeds without desynchronization.
+    let mock = spawn_mock(MockConfig {
+        drop_first_data: 3,
+        legacy_board: true,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let fw = test_fw(2500);
+    let report = client.flash(&fw, &test_opts()).expect("flash");
+    assert!(report.fallback_used, "fallback must have been used");
+    // The in-flight chunk keeps its frozen 1024 B size, the next ones
+    // switch to 512 B: 1024 + 512 + 512 + 452.
+    assert_eq!(report.chunks, 4);
+    let out = mock.join();
+    assert!(out.fin_ok);
+    assert_eq!(
+        out.received, fw,
+        "intact firmware despite the unanswered probes"
     );
 }
 
@@ -672,4 +757,284 @@ fn read_logs_delivers_new_handshake_logs_only_when_pending_not_empty() {
         .collect();
     assert_eq!(payloads, vec!["ota-log-0", "ota-log-1"]);
     let _ = mock.join();
+}
+
+// --- Restart command tests ------------------------------------------------
+
+/// Fast restart options for tests.
+fn restart_opts() -> embassy_net_boot_tools::RestartOptions {
+    embassy_net_boot_tools::RestartOptions {
+        timeout: Duration::from_millis(300),
+        retries: 3,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn restart_insecure_authorized_without_key() {
+    let mock = spawn_mock(MockConfig {
+        restart_insecure: true,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let outcome = client.restart(&restart_opts()).expect("restart");
+    assert_eq!(outcome, embassy_net_boot_tools::RestartOutcome::Authorized);
+    let out = mock.join();
+    assert!(out.restart_ok);
+    assert!(out.restart_ack_received, "step-5 Ack must be sent");
+}
+
+#[test]
+fn restart_secure_authenticated_with_key() {
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let opts = embassy_net_boot_tools::RestartOptions {
+        signing_key: Some(kp.signing_key),
+        device_id: vec![0xDE, 0xAD],
+        ..restart_opts()
+    };
+    let outcome = client.restart(&opts).expect("restart");
+    assert_eq!(
+        outcome,
+        embassy_net_boot_tools::RestartOutcome::Authenticated
+    );
+    let out = mock.join();
+    assert!(out.restart_ok);
+    assert!(out.restart_ack_received, "step-5 Ack must be sent");
+}
+
+#[test]
+fn restart_secure_wrong_key_rejected() {
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let wrong = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let opts = embassy_net_boot_tools::RestartOptions {
+        signing_key: Some(wrong.signing_key),
+        ..restart_opts()
+    };
+    let r = client.restart(&opts);
+    assert!(
+        matches!(r, Err(ClientError::Remote(15))),
+        "expected BadSignature (15), got {r:?}"
+    );
+    let out = mock.join();
+    assert!(!out.restart_ok, "no restart on invalid signature");
+}
+
+#[test]
+fn restart_secure_wrong_device_id_refused_by_payload_check() {
+    // Case 1: with the `device-id` feature (mock `device_id` configured),
+    // a wrong client identifier is refused in the request payload with
+    // BadState (code 9) before any challenge — the signature binds no
+    // identifier.
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        device_id: vec![1, 2, 3],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let opts = embassy_net_boot_tools::RestartOptions {
+        signing_key: Some(kp.signing_key),
+        device_id: vec![4, 5, 6],
+        ..restart_opts()
+    };
+    let r = client.restart(&opts);
+    assert!(
+        matches!(r, Err(ClientError::Remote(9))),
+        "expected BadState (9), got {r:?}"
+    );
+    let out = mock.join();
+    assert!(!out.restart_ok);
+}
+
+#[test]
+fn restart_secure_without_key_is_signature_missing() {
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    // No key: the secure firmware demands a challenge signature.
+    let r = client.restart(&restart_opts());
+    assert!(matches!(r, Err(ClientError::SignatureMissing)));
+    let _ = mock.join();
+}
+
+#[test]
+fn restart_reject_flag_models_persistent_failure() {
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        restart_reject: true,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let opts = embassy_net_boot_tools::RestartOptions {
+        signing_key: Some(kp.signing_key),
+        ..restart_opts()
+    };
+    let r = client.restart(&opts);
+    assert!(matches!(r, Err(ClientError::Remote(15))));
+    let out = mock.join();
+    assert!(!out.restart_ok);
+}
+
+// --- Device identifier tests (`device-id` firmware feature) ---------------
+
+#[test]
+fn device_id_required_for_logs_session() {
+    let mock = spawn_mock(MockConfig {
+        device_id: vec![0xDE, 0xAD],
+        logs_on_open: 1,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    // Without identifier: refused by the board (BadState, code 9).
+    let r = client.open_logs();
+    assert!(matches!(r, Err(ClientError::Remote(9))), "got {r:?}");
+    let _ = mock.join();
+
+    // With the matching identifier: accepted.
+    let mock = spawn_mock(MockConfig {
+        device_id: vec![0xDE, 0xAD],
+        logs_on_open: 1,
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    client.set_device_id(vec![0xDE, 0xAD]);
+    client.open_logs().expect("logs with device id");
+    let out = mock.join();
+    assert!(out.logs_opened);
+}
+
+#[test]
+fn device_id_wrong_refused_on_logs() {
+    let mock = spawn_mock(MockConfig {
+        device_id: vec![0xDE, 0xAD],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    client.set_device_id(vec![0xBE, 0xEF]);
+    let r = client.open_logs();
+    assert!(matches!(r, Err(ClientError::Remote(9))), "got {r:?}");
+    let _ = mock.join();
+}
+
+#[test]
+fn device_id_required_for_flash() {
+    let fw = test_fw(600);
+    // Without identifier: the handshake is refused before any Data.
+    let mock = spawn_mock(MockConfig {
+        device_id: vec![0xDE, 0xAD],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let r = client.flash(&fw, &test_opts());
+    assert!(matches!(r, Err(ClientError::Remote(9))), "got {r:?}");
+    let out = mock.join();
+    assert!(out.received.is_empty(), "no Data must be sent");
+
+    // With the matching identifier: the flash succeeds (the candidate
+    // payload carries the identifier, stripped by the board).
+    let mock = spawn_mock(MockConfig {
+        device_id: vec![0xDE, 0xAD],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    client.set_device_id(vec![0xDE, 0xAD]);
+    let report = client
+        .flash(&fw, &test_opts())
+        .expect("flash with device id");
+    assert_eq!(report.bytes, fw.len());
+    let out = mock.join();
+    assert_eq!(out.received, fw, "board received the intact firmware");
+}
+
+#[test]
+fn device_id_presented_without_feature_flash_succeeds() {
+    // Case 2 with candidate checking: the mock has no `device-id` feature
+    // (empty `device_id`) but evaluates the candidate against a simulated
+    // ACTIVE image. A client presenting an identifier must not be blocked:
+    // the board takes the first 8 payload bytes as the candidate and ignores
+    // the trailing identifier.
+    let fw = test_fw(600);
+    let mut other = test_fw(600);
+    other[0] ^= 0xFF; // different ACTIVE content: candidate differs
+    let mock = spawn_mock(MockConfig {
+        active_firmware: Some(other),
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    client.set_device_id(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    let report = client
+        .flash(&fw, &test_opts())
+        .expect("flash with presented id, no device-id feature");
+    assert_eq!(report.bytes, fw.len());
+    let out = mock.join();
+    assert_eq!(out.received, fw, "board received the intact firmware");
+}
+
+#[test]
+fn restart_insecure_requires_device_id() {
+    // Without identifier: refused (BadState).
+    let mock = spawn_mock(MockConfig {
+        restart_insecure: true,
+        device_id: vec![0xDE, 0xAD],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let r = client.restart(&restart_opts());
+    assert!(matches!(r, Err(ClientError::Remote(9))), "got {r:?}");
+    let _ = mock.join();
+
+    // With the matching identifier: authorized.
+    let mock = spawn_mock(MockConfig {
+        restart_insecure: true,
+        device_id: vec![0xDE, 0xAD],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let opts = embassy_net_boot_tools::RestartOptions {
+        device_id: vec![0xDE, 0xAD],
+        ..restart_opts()
+    };
+    let outcome = client.restart(&opts).expect("restart with device id");
+    assert_eq!(outcome, embassy_net_boot_tools::RestartOutcome::Authorized);
+    let out = mock.join();
+    assert!(out.restart_ok);
+    assert!(out.restart_ack_received);
+}
+
+#[test]
+fn restart_secure_with_device_id() {
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        device_id: vec![0xDE, 0xAD],
+        ..Default::default()
+    });
+    let mut client = BlNetClient::new(mock.addr).expect("client");
+    let opts = embassy_net_boot_tools::RestartOptions {
+        signing_key: Some(kp.signing_key),
+        device_id: vec![0xDE, 0xAD],
+        ..restart_opts()
+    };
+    let outcome = client.restart(&opts).expect("restart");
+    assert_eq!(
+        outcome,
+        embassy_net_boot_tools::RestartOutcome::Authenticated
+    );
+    let out = mock.join();
+    assert!(out.restart_ok);
+    assert!(out.restart_ack_received);
 }

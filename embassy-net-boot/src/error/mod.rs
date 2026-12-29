@@ -38,6 +38,14 @@ pub enum Error {
     /// range. The warning is non-blocking: the flash can continue to allow
     /// firmware correction.
     InvalidActiveRange,
+    /// Ed25519 signature invalid during the restart challenge-response
+    /// (`secure` mode): the restart is rejected and the attempt is logged.
+    BadSignature,
+    /// Chunk size different from the size announced by a fallback `Probe`
+    /// packet: a delayed pre-probe emission (obsolete size) is rejected so
+    /// it cannot be accepted while the PC has shrunk the chunk (see the
+    /// `protocol` module doc "Chunk size fallback probe").
+    SizeMismatch,
 }
 
 impl Error {
@@ -63,6 +71,8 @@ impl Error {
             Error::FlashOther => 12,
             Error::SameFirmware => 13,
             Error::InvalidActiveRange => 14,
+            Error::BadSignature => 15,
+            Error::SizeMismatch => 16,
         }
     }
 }
@@ -89,6 +99,8 @@ mod tests {
             Error::FlashOther,
             Error::SameFirmware,
             Error::InvalidActiveRange,
+            Error::BadSignature,
+            Error::SizeMismatch,
         ];
         // Each variant must be distinct from the others.
         for (i, a) in all.iter().enumerate() {
@@ -120,9 +132,11 @@ mod tests {
             Error::FlashOther,
             Error::SameFirmware,
             Error::InvalidActiveRange,
+            Error::BadSignature,
+            Error::SizeMismatch,
         ];
         let codes = all.map(|error| error.code());
-        assert_eq!(codes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(codes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         for (i, a) in codes.iter().enumerate() {
             for (j, b) in codes.iter().enumerate() {
                 if i == j {

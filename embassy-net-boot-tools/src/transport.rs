@@ -9,6 +9,18 @@ use std::time::{Duration, Instant};
 
 use embassy_net_boot::protocol::{Header, Packet, PacketType, RX_BUF};
 
+use crate::error::ClientError;
+
+/// Unwrap a packet construction, mapping a refused payload (beyond
+/// `MAX_PAYLOAD`, see [`Packet::new`]) to [`ClientError::InvalidConfig`].
+///
+/// All payloads built by this crate are statically bounded by the protocol
+/// maximum; this only fires on invalid configuration (e.g. a chunk size or
+/// device identifier beyond `MAX_PAYLOAD`), never on run-time data.
+pub fn packet_or_config_error(pkt: Option<Packet<'_>>) -> Result<Packet<'_>, ClientError> {
+    pkt.ok_or_else(|| ClientError::InvalidConfig("payload exceeds MAX_PAYLOAD".into()))
+}
+
 /// Received packet, owned (payload copied into a `Vec`).
 #[derive(Debug, Clone)]
 pub struct OwnedPacket {
@@ -206,7 +218,7 @@ mod tests {
     #[test]
     fn send_recv_roundtrip() {
         let (a, b) = pair();
-        let pkt = Packet::new(PacketType::Data, 42, b"hello");
+        let pkt = Packet::new(PacketType::Data, 42, b"hello").expect("payload within MAX_PAYLOAD");
         let n = a.send_packet(&pkt).expect("send");
         assert_eq!(n, pkt.wire_size());
         let got = b.recv_packet(Duration::from_secs(1)).expect("recv");
@@ -228,7 +240,7 @@ mod tests {
     fn corrupted_frame_ignored() {
         let (a, b) = pair();
         // Send a valid frame whose payload is corrupted after serialization.
-        let pkt = Packet::new(PacketType::Data, 1, &[1, 2, 3, 4]);
+        let pkt = Packet::new(PacketType::Data, 1, &[1, 2, 3, 4]).expect("payload within MAX_PAYLOAD");
         let mut buf = [0u8; RX_BUF];
         let n = pkt.wire_size();
         pkt.write_to(&mut buf[..n]).expect("write");
@@ -241,7 +253,7 @@ mod tests {
     #[test]
     fn recv_into_with_external_buffer() {
         let (a, b) = pair();
-        let pkt = Packet::new(PacketType::Log, 7, b"abc");
+        let pkt = Packet::new(PacketType::Log, 7, b"abc").expect("payload within MAX_PAYLOAD");
         a.send_packet(&pkt).expect("send");
         let mut buf = [0u8; RX_BUF];
         let (got, _src) = b
@@ -255,7 +267,7 @@ mod tests {
     #[test]
     fn recv_into_buffer_too_small() {
         let (a, b) = pair();
-        let pkt = Packet::new(PacketType::Data, 0, &[0u8; 100]);
+        let pkt = Packet::new(PacketType::Data, 0, &[0u8; 100]).expect("payload within MAX_PAYLOAD");
         a.send_packet(&pkt).expect("send");
         let mut small = [0u8; 20];
         // The datagram (114 B) is truncated in `small`: read_from fails
@@ -273,7 +285,7 @@ mod tests {
         let c = UdpTransport::bind("127.0.0.1:0").expect("bind c");
         let b_addr = b.local_addr().expect("addr b");
         c.connect(b_addr).expect("connect c"); // c sends to b, but b is connected to a
-        let pkt = Packet::new(PacketType::Keepalive, 0, &[]);
+        let pkt = Packet::new(PacketType::Keepalive, 0, &[]).expect("payload within MAX_PAYLOAD");
         c.send_packet(&pkt).expect("send c");
         let got = b.recv_packet(Duration::from_millis(100)).expect("recv");
         assert!(got.is_none(), "packet from another sender filtered");
@@ -288,7 +300,7 @@ mod tests {
         let (a, b) = pair();
         let handle = thread::spawn(move || {
             for i in 0..10u32 {
-                let pkt = Packet::new(PacketType::Data, i, b"x");
+                let pkt = Packet::new(PacketType::Data, i, b"x").expect("payload within MAX_PAYLOAD");
                 a.send_packet(&pkt).expect("send");
             }
         });

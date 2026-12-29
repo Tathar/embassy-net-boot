@@ -1,4 +1,4 @@
-//! # fw_flash_lib — PC tool for `embassy-net-boot` firmware
+//! # embassy_net_boot_tools — PC tool for `embassy-net-boot` firmware
 //!
 //! This is the **PC side** of the `embassy-net-boot` ecosystem.
 //! For the **firmware side** (OTA server, defmt logger), see the companion
@@ -20,6 +20,11 @@
 //!   [`read_logs`]), with loss detection via sequence numbers
 //!   ([`LogTracker`]) and semantic decoding from the firmware ELF
 //!   ([`LogDecoder`]);
+//! - **restart** the board ([`BlNetClient::restart`] /
+//!   [`restart::restart_transport`]): challenge-response authentication
+//!   with a `secure` firmware (Ed25519 signature of the SHA-512 digest of
+//!   `challenge || command type`, no device identifier bound), direct
+//!   authorization otherwise;
 //! - **sign** firmware (Ed25519, `secure` mode): [`sign`].
 //!
 //! The binary frame format is that of the `protocol` module of `embassy-net-boot`
@@ -28,7 +33,7 @@
 //!
 //! # Example
 //! ```no_run
-//! use fw_flash_lib::{BlNetClient, FlashOptions};
+//! use embassy_net_boot_tools::{BlNetClient, FlashOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let target = "192.168.1.50:4242".parse()?;
@@ -46,6 +51,7 @@ pub mod decode;
 pub mod error;
 pub mod logs;
 pub mod ota;
+pub mod restart;
 pub mod sign;
 pub mod transport;
 
@@ -54,11 +60,12 @@ pub mod transport;
 pub use embassy_net_boot::protocol;
 
 pub use client::BlNetClient;
-pub use config::{collect_config_files, load_merged_env, resolve_target_config, TargetConfig};
+pub use config::{TargetConfig, collect_config_files, load_merged_env, resolve_target_config};
 pub use decode::LogDecoder;
-pub use error::{remote_error_name, ClientError, ClientWarning};
+pub use error::{ClientError, ClientWarning, remote_error_name};
 pub use logs::{LogFrame, LogTracker};
 pub use ota::{FlashOptions, FlashReport};
+pub use restart::{RestartOptions, RestartOutcome};
 pub use transport::{OwnedPacket, UdpTransport};
 
 use std::path::Path;

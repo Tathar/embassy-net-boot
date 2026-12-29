@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "embedded", "development-tools"]
 readme = "README.md"
 
 [lib]
-name = "fw_flash_lib"
+name = "embassy_net_boot_tools"
 path = "src/lib.rs"
 
 # Binary renamed `cargo-bl-net`: it is a cargo runner, invocable via

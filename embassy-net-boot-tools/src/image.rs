@@ -197,8 +197,7 @@ fn elf32_to_binary(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
 /// Returns an error for an invalid line, checksum, address, or end of file,
 /// or if the image exceeds the partition.
 fn intel_hex_to_binary(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
-    let text =
-        std::str::from_utf8(data).map_err(|error| format!("invalid Intel HEX: {error}"))?;
+    let text = std::str::from_utf8(data).map_err(|error| format!("invalid Intel HEX: {error}"))?;
     let mut base_address = 0u64;
     let mut segments = Vec::new();
     let mut eof_seen = false;
@@ -216,12 +215,9 @@ fn intel_hex_to_binary(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> 
                 line_index + 1
             ));
         }
-        let record = line.strip_prefix(':').ok_or_else(|| {
-            format!(
-                "invalid Intel HEX: ':' missing at line {}",
-                line_index + 1
-            )
-        })?;
+        let record = line
+            .strip_prefix(':')
+            .ok_or_else(|| format!("invalid Intel HEX: ':' missing at line {}", line_index + 1))?;
         if record.len() % 2 != 0 {
             return Err(format!(
                 "invalid Intel HEX: odd number of digits at line {}",
@@ -343,9 +339,7 @@ fn uf2_to_binary(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
             || read_u32_le(block, 4)? != UF2_MAGIC_START1
             || read_u32_le(block, 508)? != UF2_MAGIC_END
         {
-            return Err(format!(
-                "invalid UF2: wrong marker at block {block_index}"
-            ));
+            return Err(format!("invalid UF2: wrong marker at block {block_index}"));
         }
         let flags = read_u32_le(block, 8)?;
         let address = u64::from(read_u32_le(block, 12)?);
@@ -367,9 +361,7 @@ fn uf2_to_binary(data: &[u8], max_size: usize) -> Result<Vec<u8>, String> {
         }
         *seen = true;
         if payload_len > UF2_DATA_LIMIT {
-            return Err(format!(
-                "invalid UF2: data too long at block {number}"
-            ));
+            return Err(format!("invalid UF2: data too long at block {number}"));
         }
         if flags & UF2_FLAG_NOFLASH == 0 && payload_len != 0 {
             let payload_end = UF2_DATA_OFFSET
@@ -643,8 +635,7 @@ mod tests {
     /// Verify detection and preservation of a raw binary.
     #[test]
     fn raw_binary_is_preserved() {
-        let (image, format) =
-            detect(&[1, 2, 3], DEFAULT_MAX_IMAGE_SIZE).expect("raw binary");
+        let (image, format) = detect(&[1, 2, 3], DEFAULT_MAX_IMAGE_SIZE).expect("raw binary");
         assert_eq!(format, FirmwareFormat::RawBinary);
         assert_eq!(format.label(), "raw binary");
         assert_eq!(image, [1, 2, 3]);
@@ -694,8 +685,12 @@ mod tests {
         // A `.hex` file whose content is not Intel HEX must be rejected,
         // not silently flashed as raw binary.
         assert!(
-            detect_and_normalize(b"\x7fELF", DEFAULT_MAX_IMAGE_SIZE, Path::new("firmware.hex"))
-                .is_err()
+            detect_and_normalize(
+                b"\x7fELF",
+                DEFAULT_MAX_IMAGE_SIZE,
+                Path::new("firmware.hex")
+            )
+            .is_err()
         );
 
         // Extension matching is case-insensitive.
@@ -735,8 +730,7 @@ mod tests {
     #[test]
     fn intel_hex_is_decoded_and_preserves_address_gaps() {
         let input = b":03000000010203F7\n:01000400AA51\n:00000001FF\n";
-        let (image, format) =
-            detect(input, DEFAULT_MAX_IMAGE_SIZE).expect("Intel HEX conversion");
+        let (image, format) = detect(input, DEFAULT_MAX_IMAGE_SIZE).expect("Intel HEX conversion");
         assert_eq!(format, FirmwareFormat::IntelHex);
         assert_eq!(format.label(), "Intel HEX converted to binary");
         assert_eq!(image, [1, 2, 3, 0xff, 0xaa]);
@@ -745,17 +739,14 @@ mod tests {
     /// Verify rejection of an Intel HEX with an incorrect checksum.
     #[test]
     fn intel_hex_bad_checksum_is_rejected() {
-        assert!(
-            detect(b":01000000AA00\n:00000001FF\n", DEFAULT_MAX_IMAGE_SIZE).is_err()
-        );
+        assert!(detect(b":01000000AA00\n:00000001FF\n", DEFAULT_MAX_IMAGE_SIZE).is_err());
     }
 
     /// Verify that Intel HEX linear addresses are converted to image offsets.
     #[test]
     fn intel_hex_extended_linear_address_is_decoded() {
         let input = b":020000041001E9\n:01000000AA55\n:00000001FF\n";
-        let (image, _) =
-            detect(input, DEFAULT_MAX_IMAGE_SIZE).expect("extended Intel HEX");
+        let (image, _) = detect(input, DEFAULT_MAX_IMAGE_SIZE).expect("extended Intel HEX");
         assert_eq!(image, [0xaa]);
     }
 
@@ -796,8 +787,7 @@ mod tests {
             .expect("end magic")
             .copy_from_slice(&UF2_MAGIC_END.to_le_bytes());
 
-        let (image, format) =
-            detect(&block, DEFAULT_MAX_IMAGE_SIZE).expect("UF2 conversion");
+        let (image, format) = detect(&block, DEFAULT_MAX_IMAGE_SIZE).expect("UF2 conversion");
         assert_eq!(format, FirmwareFormat::Uf2);
         assert_eq!(format.label(), "UF2 converted to binary");
         assert_eq!(image, [1, 2, 3]);

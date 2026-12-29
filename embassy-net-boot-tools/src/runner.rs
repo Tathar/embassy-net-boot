@@ -1,6 +1,7 @@
 //! `cargo-bl-net` — cargo runner for communicating with `embassy-net-boot`
 //! firmware: flash firmware (OTA), read `defmt` logs (UDP), validate
-//! post-OTA boot, generate keys in `bl_key/`, and sign firmware (`secure`
+//! post-OTA boot, restart the board (challenge-response authentication in
+//! `secure` mode), generate keys in `bl_key/`, and sign firmware (`secure`
 //! mode).
 //!
 //! # Usage
@@ -9,32 +10,44 @@
 //! - or `cargo-bl-net` binary in PATH: `cargo bl-net <command> ...`
 //!   (cargo then prefixes arguments with `bl-net`, ignored here).
 //!
-//! # Board address and port
+//! # Board address, port, and signing key
 //! `--addr` / `--port` are optional. If absent, the runner checks for the
 //! `ota_adresse` / `ota_port` environment variables (uppercase `OTA_ADRESSE`
 //! / `OTA_PORT` forms also accepted), then the `[env]` section of
 //! `.cargo/config.toml`. Without an address found, the command fails with an
 //! explicit message; the port defaults to 4242 (protocol constant).
+//!
+//! The Ed25519 private key follows the same resolution chain: `--key` option,
+//! then `ota_key` / `OTA_KEY` environment variables, then the `[env]` section
+//! of `.cargo/config.toml`, then the local `bl_key/` pair. The resolved key
+//! signs the firmware (`Fin` packet) and authenticates the PC during the
+//! session challenge-response against a `secure` firmware.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use ed25519_dalek::SigningKey;
 
-use fw_flash_lib::{
-    protocol::OtaStatus, resolve_target_config, sign, BlNetClient, ClientError, FlashOptions,
-    LogDecoder, LogTracker, TargetConfig,
+use embassy_net_boot_tools::{
+    BlNetClient, ClientError, FlashOptions, LogDecoder, LogTracker, TargetConfig, load_merged_env,
+    protocol::OtaStatus, resolve_target_config, sign,
 };
 
 mod image;
-use image::{detect_and_normalize, FirmwareFormat};
+use image::{FirmwareFormat, detect_and_normalize};
 
 const KEY_DIRECTORY: &str = "bl_key";
 const PRIVATE_KEY_FILE: &str = "private.key";
 const PUBLIC_KEY_FILE: &str = "public.key";
+
+/// Environment variable names for the Ed25519 private key, in priority order
+/// (same convention as `ota_adresse` / `ota_port`).
+const ENV_KEY_KEYS: [&str; 2] = ["ota_key", "OTA_KEY"];
 
 /// Cargo runner `cargo bl-net` for `embassy-net-boot` firmware (OTA flash + defmt
 /// logs over UDP).
@@ -82,9 +95,13 @@ enum Cmd {
         /// Maximum number of retransmissions per packet.
         #[arg(long, default_value_t = 10)]
         max_retries: u8,
-        /// Explicit Ed25519 private key (hex). Otherwise, automatically uses
-        /// `bl_key/private.key` and `bl_key/public.key` if present. Ignored
-        /// with `--insecure`. The public key must be compiled into the firmware.
+        /// Explicit Ed25519 private key (hex). Otherwise, resolved like the
+        /// OTA target: `ota_key`/`OTA_KEY` environment variable, `[env]`
+        /// section of `.cargo/config.toml`, then `bl_key/private.key` and
+        /// `bl_key/public.key` if present. Ignored with `--insecure`. The
+        /// public key must be compiled into the firmware. The key signs the
+        /// firmware (`Fin`) and answers the `SessionChallenge` of a `secure`
+        /// firmware.
         #[arg(long)]
         key: Option<String>,
         /// Force an unsigned transfer, even if a local pair is present.
@@ -97,6 +114,11 @@ enum Cmd {
         /// Ctrl-C).
         #[arg(long)]
         log: bool,
+        /// Device identifier (hex) sent in session-opening requests. Must
+        /// match the firmware's `device-id` feature configuration
+        /// (`NetBootServer::new`); refused by the board otherwise.
+        #[arg(long)]
+        device_id: Option<String>,
         /// Imposed wait duration before validation (seconds). By default,
         /// estimated at 3 times the flash time + 60 s.
         /// `--reboot-wait-s` remains accepted as an alias.
@@ -117,6 +139,21 @@ enum Cmd {
         /// Firmware ELF file: decode defmt frames (otherwise hex/ascii display).
         #[arg(long)]
         elf: Option<PathBuf>,
+        /// Device identifier (hex) sent in the session-opening request. Must
+        /// match the firmware's `device-id` feature configuration.
+        #[arg(long)]
+        device_id: Option<String>,
+        /// Explicit Ed25519 private key (hex). Otherwise, resolved like for
+        /// `flash`: `ota_key`/`OTA_KEY` environment variable, `[env]` section
+        /// of `.cargo/config.toml`, then `bl_key/` pair. Required against a
+        /// `secure` firmware (answers the `SessionChallenge`); ignored by a
+        /// non-secure firmware. Incompatible with `--insecure`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Do not use any key (non-secure firmware). Incompatible with
+        /// `--key`.
+        #[arg(long)]
+        insecure: bool,
     },
     /// Send `Validate` to the board (boot confirmation after OTA).
     Validate {
@@ -126,6 +163,67 @@ enum Cmd {
         /// UDP port of the board (default 4242).
         #[arg(long)]
         port: Option<u16>,
+        /// Device identifier (hex) sent in the session-opening request. Must
+        /// match the firmware's `device-id` feature configuration.
+        #[arg(long)]
+        device_id: Option<String>,
+        /// Explicit Ed25519 private key (hex). Otherwise, resolved like for
+        /// `flash`: `ota_key`/`OTA_KEY` environment variable, `[env]` section
+        /// of `.cargo/config.toml`, then `bl_key/` pair. Required against a
+        /// `secure` firmware (answers the `SessionChallenge`); ignored by a
+        /// non-secure firmware. Incompatible with `--insecure`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Do not use any key (non-secure firmware). Incompatible with
+        /// `--key`.
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Restart the board (challenge-response authentication with a `secure`
+    /// firmware, direct authorization with a non-secure firmware).
+    Restart {
+        /// IP address (or hostname) of the board (see `flash --addr`).
+        #[arg(long)]
+        addr: Option<String>,
+        /// UDP port of the board (default 4242).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit Ed25519 private key (hex). Otherwise, resolved like for
+        /// `flash`: `ota_key`/`OTA_KEY` environment variable, `[env]` section
+        /// of `.cargo/config.toml`, then `bl_key/` pair. Required
+        /// against a `secure` firmware; ignored by a non-secure firmware.
+        /// Incompatible with `--insecure`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Do not use any key (non-secure firmware). Incompatible with
+        /// `--key`.
+        #[arg(long)]
+        insecure: bool,
+        /// Device identifier (hex) sent in the request payload (not bound
+        /// into the signed message). Must match the identifier provided to
+        /// `NetBootServer::new` (firmware `device-id` feature); ignored by a
+        /// firmware without the feature. Default: empty.
+        #[arg(long)]
+        device_id: Option<String>,
+        /// After the restart, wait for the board to boot and display its
+        /// logs (Ctrl-C to stop). No log is displayed before the end of
+        /// the authentication.
+        #[arg(long)]
+        logs: bool,
+        /// Firmware ELF file for decoding defmt logs (with `--logs`).
+        #[arg(long)]
+        elf: Option<PathBuf>,
+        /// Maximum wait for the board to come back after the reset, in
+        /// seconds (default 60). Used with `--logs`.
+        #[arg(long, default_value_t = 60)]
+        boot_timeout_s: u64,
+        /// Wait window for each response, in ms (default 1000, aligned on
+        /// the firmware's challenge rate-limit interval).
+        #[arg(long, default_value_t = 1000)]
+        timeout_ms: u64,
+        /// Maximum number of `RestartRequest` attempts (default 5).
+        #[arg(long, default_value_t = 5)]
+        retries: u8,
     },
     /// Generate and save an Ed25519 key pair in `bl_key/`.
     Keygen,
@@ -311,7 +409,11 @@ fn load_local_signing_key(directory: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Choose the flash key or explicitly disable secure mode.
+/// Choose the signing key or explicitly disable secure mode.
+///
+/// The key follows the same resolution chain as the OTA target configuration:
+/// `--key` option > `ota_key` / `OTA_KEY` environment variables > `[env]`
+/// section of `.cargo/config.toml` > local `bl_key/` pair.
 ///
 /// # Parameters
 /// - `explicit_key`: private key provided by `--key`, if present.
@@ -329,6 +431,42 @@ fn resolve_flash_signing_key(
     force_insecure: bool,
     directory: &Path,
 ) -> Result<Option<String>, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let merged = load_merged_env(&cwd);
+    resolve_key_inner(
+        explicit_key,
+        force_insecure,
+        &|k| std::env::var(k).ok(),
+        &merged,
+        directory,
+    )
+}
+
+/// Core of the key resolution, testable without touching the process
+/// environment (same pattern as `config::resolve_inner`).
+///
+/// # Parameters
+/// - `explicit_key`: private key provided by `--key`, if present.
+/// - `force_insecure`: request to not use any key.
+/// - `get_env`: environment variable lookup.
+/// - `merged_config`: merged `[env]` section of `.cargo/config.toml` files.
+/// - `directory`: local key pair directory.
+///
+/// # Return
+/// Returns the key to use, or `None` for an insecure transfer.
+///
+/// # Errors
+/// Returns an error if `--key` is combined with `--insecure` or if the local
+/// pair is invalid.
+fn resolve_key_inner(
+    explicit_key: Option<&str>,
+    force_insecure: bool,
+    get_env: &dyn Fn(&str) -> Option<String>,
+    merged_config: &BTreeMap<String, String>,
+    directory: &Path,
+) -> Result<Option<String>, String> {
+    // --insecure overrides every other source (environment, config file,
+    // local pair), exactly like it overrides the local pair today.
     if force_insecure {
         return if explicit_key.is_some() {
             Err("--insecure cannot be combined with --key".into())
@@ -336,16 +474,71 @@ fn resolve_flash_signing_key(
             Ok(None)
         };
     }
-    match explicit_key {
-        Some(key) => Ok(Some(key.to_owned())),
-        None => load_local_signing_key(directory),
+    // Same priority chain as the OTA target: CLI option > environment
+    // variables > [env] of .cargo/config.toml > local bl_key/ pair.
+    if let Some(key) = explicit_key {
+        return Ok(Some(key.to_owned()));
     }
+    for name in ENV_KEY_KEYS {
+        if let Some(key) = get_env(name) {
+            return Ok(Some(key));
+        }
+    }
+    for name in ENV_KEY_KEYS {
+        if let Some(key) = merged_config.get(name) {
+            return Ok(Some(key.clone()));
+        }
+    }
+    load_local_signing_key(directory)
+}
+
+/// Parse an optional hex-encoded private key into a `SigningKey`.
+///
+/// # Parameters
+/// - `key_hex`: hex-encoded private key, if any.
+///
+/// # Return
+/// Returns the parsed key, or `None` when no key was resolved.
+///
+/// # Errors
+/// Returns an error if the hex is invalid or of wrong length.
+fn optional_signing_key(key_hex: Option<&str>) -> Result<Option<SigningKey>, String> {
+    key_hex
+        .map(sign::signing_key_from_hex)
+        .transpose()
+        .map_err(|e| e.to_string())
 }
 
 /// Build a client connected to the target.
 fn client(cfg: &TargetConfig) -> Result<BlNetClient, ClientError> {
     let target = cfg.socket_addr()?;
     BlNetClient::new(target)
+}
+
+/// Parse a `--device-id` hex option into bytes.
+///
+/// # Parameters
+/// - `device_id`: optional hex string from the CLI.
+///
+/// # Return
+/// The decoded identifier (empty when absent).
+///
+/// # Errors
+/// Returns an error if the hex is invalid or the identifier exceeds
+/// `MAX_DEVICE_ID_LEN` bytes.
+fn parse_device_id(device_id: Option<&String>) -> Result<Vec<u8>, String> {
+    let Some(hex_id) = device_id else {
+        return Ok(Vec::new());
+    };
+    let bytes = hex::decode(hex_id.trim()).map_err(|e| format!("invalid --device-id hex: {e}"))?;
+    if bytes.len() > embassy_net_boot_tools::protocol::MAX_DEVICE_ID_LEN {
+        return Err(format!(
+            "--device-id too long: {} bytes (max {})",
+            bytes.len(),
+            embassy_net_boot_tools::protocol::MAX_DEVICE_ID_LEN
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Prepare a decoded line with its number aligned to five characters.
@@ -672,6 +865,7 @@ fn cmd_flash(cmd: &Cmd) -> Result<(), String> {
         key,
         insecure,
         log,
+        device_id,
         boot_timeout_s,
     } = cmd
     else {
@@ -682,6 +876,10 @@ fn cmd_flash(cmd: &Cmd) -> Result<(), String> {
         return Err("--boot-timeout-s delay must be greater than zero".into());
     }
     let key_hex = resolve_flash_signing_key(key.as_deref(), *insecure, Path::new(KEY_DIRECTORY))?;
+    // Parse the key once: it signs the firmware (Fin packet) and
+    // authenticates the PC during the session challenge-response against a
+    // `secure` firmware.
+    let signing_key = optional_signing_key(key_hex.as_deref())?;
     let cfg = target(addr.clone(), *port)?;
     let source = std::fs::read(file).map_err(|e| format!("reading {}: {e}", file.display()))?;
     let (fw, format) = detect_and_normalize(&source, max_size, file)?;
@@ -702,10 +900,9 @@ fn cmd_flash(cmd: &Cmd) -> Result<(), String> {
         max_retries: *max_retries,
         ..Default::default()
     };
-    if let Some(key_hex) = key_hex.as_deref() {
+    if let Some(sk) = signing_key.as_ref() {
         // The signed digest covers exactly the normalized bytes sent.
-        let sk = sign::signing_key_from_hex(key_hex).map_err(|e| e.to_string())?;
-        let sig = sign::sign_bytes(&sk, &fw);
+        let sig = sign::sign_bytes(sk, &fw);
         println!("Ed25519 signature: {}", hex::encode(sig));
         println!(
             "Associated public key: {}",
@@ -720,6 +917,11 @@ fn cmd_flash(cmd: &Cmd) -> Result<(), String> {
     }
     opts.validate().map_err(|e| e.to_string())?;
     let mut client = client(&cfg).map_err(|e| e.to_string())?;
+    // The same key answers the `SessionChallenge` of a `secure` firmware:
+    // `flash_with_progress` injects it into the flash options, and it also
+    // covers the post-flash boot validation and the log session (`--log`).
+    client.set_signing_key(signing_key.clone());
+    client.set_device_id(parse_device_id(device_id.as_ref())?);
     println!(
         "Flashing {} ({}; {} bytes) to {}:{} ...",
         file.display(),
@@ -887,12 +1089,20 @@ fn cmd_logs(cmd: &Cmd) -> Result<(), String> {
         port,
         duration,
         elf,
+        device_id,
+        key,
+        insecure,
     } = cmd
     else {
         return Err("unexpected command".into());
     };
+    let key_hex = resolve_flash_signing_key(key.as_deref(), *insecure, Path::new(KEY_DIRECTORY))?;
     let cfg = target(addr.clone(), *port)?;
     let mut client = client(&cfg).map_err(|e| e.to_string())?;
+    // Answer the `SessionChallenge` of a `secure` firmware when opening the
+    // log session.
+    client.set_signing_key(optional_signing_key(key_hex.as_deref())?);
+    client.set_device_id(parse_device_id(device_id.as_ref())?);
     let decoder = match elf {
         Some(p) => Some(LogDecoder::from_elf_file(p).map_err(|e| e.to_string())?),
         None => None,
@@ -925,16 +1135,117 @@ fn cmd_logs(cmd: &Cmd) -> Result<(), String> {
 }
 
 fn cmd_validate(cmd: &Cmd) -> Result<(), String> {
-    let Cmd::Validate { addr, port } = cmd else {
+    let Cmd::Validate {
+        addr,
+        port,
+        device_id,
+        key,
+        insecure,
+    } = cmd
+    else {
         return Err("unexpected command".into());
     };
+    let key_hex = resolve_flash_signing_key(key.as_deref(), *insecure, Path::new(KEY_DIRECTORY))?;
     let cfg = target(addr.clone(), *port)?;
     let mut client = client(&cfg).map_err(|e| e.to_string())?;
+    // Answer the `SessionChallenge` of a `secure` firmware when reopening
+    // the OTA session for the boot validation.
+    client.set_signing_key(optional_signing_key(key_hex.as_deref())?);
+    client.set_device_id(parse_device_id(device_id.as_ref())?);
     client.validate_boot().map_err(|e| e.to_string())?;
     println!(
         "Boot validated (Validate acknowledged) for {}:{}",
         cfg.addr, cfg.port
     );
+    Ok(())
+}
+
+/// Restart the board, optionally followed by log reading.
+///
+/// # Parameters
+/// - `cmd`: arguments of the `restart` subcommand.
+///
+/// # Return
+/// Returns `Ok(())` once the restart is acknowledged (and after log reading
+/// ends if `--logs` was passed).
+///
+/// # Errors
+/// Returns a configuration, transport, or authentication error (firmware
+/// unreachable, missing acknowledgement, invalid signature).
+fn cmd_restart(cmd: &Cmd) -> Result<(), String> {
+    let Cmd::Restart {
+        addr,
+        port,
+        key,
+        insecure,
+        device_id,
+        logs,
+        elf,
+        boot_timeout_s,
+        timeout_ms,
+        retries,
+    } = cmd
+    else {
+        return Err("unexpected command".into());
+    };
+    if *boot_timeout_s == 0 && *logs {
+        return Err("--boot-timeout-s delay must be greater than zero".into());
+    }
+    // Same key resolution as flash: explicit --key, otherwise the local
+    // bl_key/ pair, otherwise no key (non-secure firmware).
+    let key_hex = resolve_flash_signing_key(key.as_deref(), *insecure, Path::new(KEY_DIRECTORY))?;
+    let device_id = parse_device_id(device_id.as_ref())?;
+    let cfg = target(addr.clone(), *port)?;
+    let mut opts = embassy_net_boot_tools::RestartOptions {
+        device_id,
+        timeout: Duration::from_millis(*timeout_ms),
+        retries: *retries,
+        ..Default::default()
+    };
+    if let Some(key_hex) = key_hex.as_deref() {
+        opts.signing_key = Some(sign::signing_key_from_hex(key_hex).map_err(|e| e.to_string())?);
+    }
+    let mut client = client(&cfg).map_err(|e| e.to_string())?;
+    // Keep the key on the client as well: with `--logs`, the post-reset log
+    // session opens a new `SessionLogs` handshake that the rebooted `secure`
+    // firmware challenges again (the authentication state is RAM-only and
+    // does not survive the reset).
+    client.set_signing_key(opts.signing_key.clone());
+    let outcome = client.restart(&opts).map_err(|e| e.to_string())?;
+    match outcome {
+        embassy_net_boot_tools::RestartOutcome::Authenticated => println!(
+            "Restart authenticated (challenge-response validated) for {}:{}; board is resetting.",
+            cfg.addr, cfg.port
+        ),
+        embassy_net_boot_tools::RestartOutcome::Authorized => println!(
+            "Restart authorized (non-secure firmware, no key exchange) for {}:{}; board is resetting.",
+            cfg.addr, cfg.port
+        ),
+    }
+
+    if *logs {
+        let decoder = match elf {
+            Some(p) => Some(LogDecoder::from_elf_file(p).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        // Let the reset happen before the first log session attempt, so the
+        // old firmware cannot accept the session in place of the rebooted
+        // one (the firmware waits at most RESTART_ACK_TIMEOUT_MS = 2 s for
+        // the step-5 Ack before resetting anyway).
+        std::thread::sleep(Duration::from_secs(3));
+        // Retry the log session handshake until the board comes back: each
+        // attempt waits 500 ms, so the attempt count covers boot_timeout_s.
+        // Logs received during the successful handshake are delivered by
+        // read_logs (boot logs buffered in the firmware ring are drained
+        // once the session opens).
+        let attempts = (boot_timeout_s.saturating_mul(2)).clamp(1, 255) as u8;
+        client.set_handshake(Duration::from_millis(500), attempts);
+        stream_logs(
+            &mut client,
+            decoder.as_ref(),
+            "Logs after restart (Ctrl-C to stop):",
+        )?;
+    }
     Ok(())
 }
 
@@ -999,6 +1310,7 @@ fn main() -> ExitCode {
         Cmd::Flash { .. } => cmd_flash(&cli.cmd),
         Cmd::Logs { .. } => cmd_logs(&cli.cmd),
         Cmd::Validate { .. } => cmd_validate(&cli.cmd),
+        Cmd::Restart { .. } => cmd_restart(&cli.cmd),
         Cmd::Keygen => cmd_keygen(),
         Cmd::Sign { .. } => cmd_sign(&cli.cmd),
     };
@@ -1013,7 +1325,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_decoded_log, Cli, Cmd};
+    use super::{Cli, Cmd, format_decoded_log};
     use clap::Parser;
     use std::time::Duration;
 
@@ -1091,23 +1403,31 @@ mod tests {
         std::fs::write(&path, &elf).expect("write minimal ELF");
 
         // No ELF at all: no decoder, no error.
-        assert!(super::resolve_log_decoder(None, true, true)
-            .expect("no elf")
-            .is_none());
+        assert!(
+            super::resolve_log_decoder(None, true, true)
+                .expect("no elf")
+                .is_none()
+        );
         // Auto-resolved ELF without .defmt: warning + None, never an error,
         // even with --log (the flash must proceed).
-        assert!(super::resolve_log_decoder(Some(&path), false, false)
-            .expect("optional decoder")
-            .is_none());
-        assert!(super::resolve_log_decoder(Some(&path), true, false)
-            .expect("auto elf with --log stays optional")
-            .is_none());
+        assert!(
+            super::resolve_log_decoder(Some(&path), false, false)
+                .expect("optional decoder")
+                .is_none()
+        );
+        assert!(
+            super::resolve_log_decoder(Some(&path), true, false)
+                .expect("auto elf with --log stays optional")
+                .is_none()
+        );
         // Explicitly requested decoder (--elf + --log): the failure surfaces.
         assert!(super::resolve_log_decoder(Some(&path), true, true).is_err());
         // Explicit --elf without --log: the decoder is unused, no error.
-        assert!(super::resolve_log_decoder(Some(&path), false, true)
-            .expect("explicit elf without --log")
-            .is_none());
+        assert!(
+            super::resolve_log_decoder(Some(&path), false, true)
+                .expect("explicit elf without --log")
+                .is_none()
+        );
 
         std::fs::remove_file(&path).expect("remove minimal ELF");
     }
@@ -1214,6 +1534,136 @@ mod tests {
         );
 
         std::fs::remove_dir_all(directory).expect("remove key test directory");
+    }
+
+    /// Verify the key resolution chain: `--key` > env `ota_key`/`OTA_KEY` >
+    /// `[env]` of `.cargo/config.toml` > local `bl_key/` pair, and the
+    /// `--insecure` override.
+    #[test]
+    fn key_resolution_follows_ota_priority_chain() {
+        let directory = std::env::temp_dir().join(format!(
+            "cargo-bl-net-keychain-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create key test directory");
+        // A valid local pair, to prove the other sources take priority over it.
+        let kp = super::sign::generate_keypair();
+        let local_hex = super::sign::signing_key_to_hex(&kp.signing_key);
+        std::fs::write(
+            directory.join(super::PRIVATE_KEY_FILE),
+            &local_hex,
+        )
+        .expect("write private key");
+        std::fs::write(
+            directory.join(super::PUBLIC_KEY_FILE),
+            super::sign::verifying_key_to_hex(&kp.verifying_key),
+        )
+        .expect("write public key");
+
+        let env_none = |_: &str| None;
+        let no_config = std::collections::BTreeMap::new();
+
+        // No other source: fallback to the local bl_key/ pair.
+        assert_eq!(
+            super::resolve_key_inner(None, false, &env_none, &no_config, &directory)
+                .expect("local fallback"),
+            Some(local_hex)
+        );
+        // Environment variable (lowercase then uppercase) beats the local pair.
+        let env = |k: &str| (k == "ota_key").then(|| "envkey".to_string());
+        assert_eq!(
+            super::resolve_key_inner(None, false, &env, &no_config, &directory).expect("env key"),
+            Some("envkey".to_owned())
+        );
+        let env_upper = |k: &str| (k == "OTA_KEY").then(|| "ENVKEY".to_string());
+        assert_eq!(
+            super::resolve_key_inner(None, false, &env_upper, &no_config, &directory)
+                .expect("env uppercase"),
+            Some("ENVKEY".to_owned())
+        );
+        // Environment beats the config.toml [env] section.
+        let mut config = std::collections::BTreeMap::new();
+        config.insert("ota_key".to_string(), "configkey".to_string());
+        assert_eq!(
+            super::resolve_key_inner(None, false, &env, &config, &directory)
+                .expect("env over config"),
+            Some("envkey".to_owned())
+        );
+        // config.toml [env] is used when no environment variable is set.
+        assert_eq!(
+            super::resolve_key_inner(None, false, &env_none, &config, &directory)
+                .expect("config key"),
+            Some("configkey".to_owned())
+        );
+        // Explicit --key beats every other source.
+        assert_eq!(
+            super::resolve_key_inner(Some("explicit"), false, &env, &config, &directory)
+                .expect("explicit key"),
+            Some("explicit".to_owned())
+        );
+        // --insecure overrides every source but refuses an explicit --key.
+        assert_eq!(
+            super::resolve_key_inner(None, true, &env, &config, &directory).expect("insecure"),
+            None
+        );
+        assert!(
+            super::resolve_key_inner(Some("explicit"), true, &env, &config, &directory).is_err()
+        );
+
+        std::fs::remove_dir_all(directory).expect("remove key test directory");
+    }
+
+    /// Verify the optional hex key parsing boundaries.
+    #[test]
+    fn optional_signing_key_parsing_boundaries() {
+        // Absent key: None, no error.
+        assert!(
+            super::optional_signing_key(None)
+                .expect("no key")
+                .is_none()
+        );
+        // Valid 32-byte hex key: parsed, same public key.
+        let kp = super::sign::generate_keypair();
+        let hex = super::sign::signing_key_to_hex(&kp.signing_key);
+        let parsed = super::optional_signing_key(Some(&hex))
+            .expect("valid hex")
+            .expect("some key");
+        assert_eq!(
+            super::sign::verifying_key_to_hex(&parsed.verifying_key()),
+            super::sign::verifying_key_to_hex(&kp.verifying_key)
+        );
+        // Invalid hex and wrong length (31 and 33 bytes) are rejected.
+        assert!(super::optional_signing_key(Some("zz")).is_err());
+        assert!(super::optional_signing_key(Some(&"ab".repeat(31))).is_err());
+        assert!(super::optional_signing_key(Some(&"ab".repeat(33))).is_err());
+        // Empty string is rejected too (0 bytes).
+        assert!(super::optional_signing_key(Some("")).is_err());
+    }
+
+    /// Verify the `--key`/`--insecure` options on `logs` and `validate`.
+    #[test]
+    fn logs_and_validate_accept_key_options() {
+        for cmd in ["logs", "validate"] {
+            let cli = Cli::try_parse_from(["cargo-bl-net", cmd, "--key", "ab"])
+                .expect("parse with key");
+            let (key, insecure) = match &cli.cmd {
+                Cmd::Logs { key, insecure, .. } | Cmd::Validate { key, insecure, .. } => {
+                    (key.as_deref(), *insecure)
+                }
+                _ => panic!("expected {cmd} command"),
+            };
+            assert_eq!(key, Some("ab"), "command {cmd}");
+            assert!(!insecure, "command {cmd}");
+
+            let cli = Cli::try_parse_from(["cargo-bl-net", cmd, "--insecure"])
+                .expect("parse insecure");
+            let insecure = match &cli.cmd {
+                Cmd::Logs { insecure, .. } | Cmd::Validate { insecure, .. } => *insecure,
+                _ => panic!("expected {cmd} command"),
+            };
+            assert!(insecure, "command {cmd}");
+        }
     }
 
     /// Verify suffixes, default value, and invalid sizes.
@@ -1331,9 +1781,114 @@ mod tests {
     #[test]
     fn boot_validation_rejects_zero_timeout() {
         let target = "127.0.0.1:9".parse().expect("parse target");
-        let mut client = fw_flash_lib::BlNetClient::new(target).expect("create client");
+        let mut client = embassy_net_boot_tools::BlNetClient::new(target).expect("create client");
         let result =
             super::wait_for_boot_and_validate(&mut client, std::time::Duration::ZERO, false);
         assert!(result.is_err());
+    }
+
+    /// Verify the restart subcommand parsing, defaults, and options.
+    #[test]
+    fn restart_subcommand_parsing() {
+        let cli = Cli::try_parse_from(["cargo-bl-net", "restart", "--addr", "127.0.0.1"])
+            .expect("parse restart");
+        let Cmd::Restart {
+            logs,
+            boot_timeout_s,
+            timeout_ms,
+            retries,
+            device_id,
+            insecure,
+            key,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected restart command");
+        };
+        assert!(!logs);
+        assert_eq!(boot_timeout_s, 60);
+        assert_eq!(timeout_ms, 1000);
+        assert_eq!(retries, 5);
+        assert!(device_id.is_none());
+        assert!(!insecure);
+        assert!(key.is_none());
+
+        let cli = Cli::try_parse_from([
+            "cargo-bl-net",
+            "restart",
+            "--logs",
+            "--device-id",
+            "deadbeef",
+            "--key",
+            "ab",
+            "--boot-timeout-s",
+            "30",
+            "--timeout-ms",
+            "750",
+            "--retries",
+            "3",
+        ])
+        .expect("parse restart options");
+        let Cmd::Restart {
+            logs,
+            device_id,
+            boot_timeout_s,
+            timeout_ms,
+            retries,
+            key,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected restart command");
+        };
+        assert!(logs);
+        assert_eq!(device_id.as_deref(), Some("deadbeef"));
+        assert_eq!(boot_timeout_s, 30);
+        assert_eq!(timeout_ms, 750);
+        assert_eq!(retries, 3);
+        assert_eq!(key.as_deref(), Some("ab"));
+    }
+
+    /// Verify the --device-id option parsing on all commands and the
+    /// parse_device_id helper boundaries.
+    #[test]
+    fn device_id_option_parsing() {
+        // parse_device_id boundaries.
+        assert_eq!(
+            super::parse_device_id(None).expect("none"),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            super::parse_device_id(Some(&"deadbeef".to_string())).expect("hex"),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        // Invalid hex.
+        assert!(super::parse_device_id(Some(&"zz".to_string())).is_err());
+        // Oversized identifier (17 bytes > MAX_DEVICE_ID_LEN = 16).
+        let too_long = "ab".repeat(17);
+        assert!(super::parse_device_id(Some(&too_long)).is_err());
+        // Exact limit: 16 bytes accepted.
+        let max_id = "ab".repeat(16);
+        assert_eq!(
+            super::parse_device_id(Some(&max_id)).expect("max").len(),
+            16
+        );
+
+        // The option exists on flash, logs, validate, and restart.
+        for cmd in ["flash", "logs", "validate", "restart"] {
+            let mut args = vec!["cargo-bl-net", cmd, "--device-id", "deadbeef"];
+            if cmd == "flash" {
+                args.insert(2, "firmware.bin");
+            }
+            let cli = Cli::try_parse_from(&args).expect("parse with device id");
+            let found = match &cli.cmd {
+                Cmd::Flash { device_id, .. }
+                | Cmd::Logs { device_id, .. }
+                | Cmd::Validate { device_id, .. }
+                | Cmd::Restart { device_id, .. } => device_id.as_deref(),
+                _ => None,
+            };
+            assert_eq!(found, Some("deadbeef"), "command {cmd}");
+        }
     }
 }

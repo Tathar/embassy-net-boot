@@ -6,7 +6,7 @@
 //!
 //! # Example
 //! ```no_run
-//! use fw_flash_lib::{BlNetClient, FlashOptions};
+//! use embassy_net_boot_tools::{BlNetClient, FlashOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let target = "192.168.1.50:4242".parse()?;
@@ -22,12 +22,14 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use embassy_net_boot::protocol::{next_seq, OtaStatus, Packet, PacketType};
+use ed25519_dalek::SigningKey;
+
+use embassy_net_boot::protocol::{OtaStatus, Packet, PacketType, next_seq};
 
 use crate::error::ClientError;
 use crate::logs::LogFrame;
 use crate::ota::{self, FlashOptions, FlashReport};
-use crate::transport::UdpTransport;
+use crate::transport::{UdpTransport, packet_or_config_error};
 
 /// Computes the polling wait, or indicates that the read duration has elapsed.
 ///
@@ -64,6 +66,17 @@ pub struct BlNetClient {
     handshake_timeout: Duration,
     /// Number of handshake attempts (default 5).
     handshake_retries: u8,
+    /// Device identifier sent in every session-opening request
+    /// (`SessionLogs`, `SessionOta`, `RestartRequest` payloads) when the
+    /// firmware is compiled with the `device-id` feature. Empty by default:
+    /// requests are then sent without identifier, as before.
+    device_id: Vec<u8>,
+    /// Ed25519 private key for session-level challenge-response
+    /// authentication (`secure` firmware). When the firmware responds to a
+    /// session-opening request with a `SessionChallenge`, this key signs
+    /// the challenge. `None` (default) is only valid against a non-secure
+    /// firmware.
+    signing_key: Option<SigningKey>,
 }
 
 impl BlNetClient {
@@ -90,6 +103,8 @@ impl BlNetClient {
             ka_seq: 0,
             handshake_timeout: Duration::from_secs(1),
             handshake_retries: 5,
+            device_id: Vec::new(),
+            signing_key: None,
         })
     }
 
@@ -117,18 +132,55 @@ impl BlNetClient {
         self.handshake_retries = retries;
     }
 
+    /// Set the device identifier sent in every session-opening request
+    /// (`device-id` firmware feature). It must match the identifier provided
+    /// to `NetBootServer::new` on the firmware side; a mismatch is refused by
+    /// the board with `Error::BadState`. Against a firmware without the
+    /// feature, a presented identifier is ignored and accepted (the
+    /// challenge signature binds no identifier). Empty (default) sends
+    /// requests without identifier.
+    ///
+    /// # Parameters
+    /// - `device_id`: identifier (at most `MAX_DEVICE_ID_LEN` = 16 bytes).
+    pub fn set_device_id(&mut self, device_id: Vec<u8>) {
+        self.device_id = device_id;
+    }
+
+    /// Set the Ed25519 private key used for session-level challenge-response
+    /// authentication (`secure` firmware). When the firmware responds to a
+    /// session-opening request (`SessionLogs`, `SessionOta`) with a
+    /// `SessionChallenge` instead of an `Ack`, this key signs the challenge.
+    /// Must correspond to the public key compiled into the firmware.
+    ///
+    /// # Parameters
+    /// - `signing_key`: Ed25519 private key, or `None` to disable
+    ///   challenge-response (only valid against a non-secure firmware).
+    pub fn set_signing_key(&mut self, signing_key: Option<SigningKey>) {
+        self.signing_key = signing_key;
+    }
+
     /// Open a log session (handshake `SessionLogs` → `Ack`).
     ///
     /// # Errors
     /// - `ClientError::Timeout` if the board does not respond.
     pub fn open_logs(&mut self) -> Result<(), ClientError> {
-        let pending = &mut self.pending_logs;
+        let Self {
+            transport,
+            pending_logs,
+            device_id,
+            signing_key,
+            handshake_timeout,
+            handshake_retries,
+            ..
+        } = self;
         ota::handshake(
-            &self.transport,
+            transport,
             PacketType::SessionLogs,
-            self.handshake_timeout,
-            self.handshake_retries,
-            &mut |frame| pending.push_back(frame.clone()),
+            device_id,
+            signing_key.as_ref(),
+            *handshake_timeout,
+            *handshake_retries,
+            &mut |frame| pending_logs.push_back(frame.clone()),
         )
     }
 
@@ -139,13 +191,23 @@ impl BlNetClient {
     /// # Errors
     /// - `ClientError::Timeout` if the board does not respond.
     pub fn open_ota(&mut self) -> Result<(), ClientError> {
-        let pending = &mut self.pending_logs;
+        let Self {
+            transport,
+            pending_logs,
+            device_id,
+            signing_key,
+            handshake_timeout,
+            handshake_retries,
+            ..
+        } = self;
         ota::handshake(
-            &self.transport,
+            transport,
             PacketType::SessionOta,
-            self.handshake_timeout,
-            self.handshake_retries,
-            &mut |frame| pending.push_back(frame.clone()),
+            device_id,
+            signing_key.as_ref(),
+            *handshake_timeout,
+            *handshake_retries,
+            &mut |frame| pending_logs.push_back(frame.clone()),
         )
     }
 
@@ -156,7 +218,7 @@ impl BlNetClient {
     /// # Errors
     /// - `ClientError::Io`.
     pub fn send_keepalive(&mut self) -> Result<(), ClientError> {
-        let ka = Packet::new(PacketType::Keepalive, self.ka_seq, &[]);
+        let ka = packet_or_config_error(Packet::new(PacketType::Keepalive, self.ka_seq, &[]))?;
         self.ka_seq = next_seq(self.ka_seq);
         self.transport.send_packet(&ka)?;
         Ok(())
@@ -200,14 +262,26 @@ impl BlNetClient {
         // Logs received before the Ack (e.g. reordered UDP packets) are
         // buffered during the handshake, then delivered below.
         let baseline = self.pending_logs.len();
-        let pending = &mut self.pending_logs;
-        ota::handshake(
-            &self.transport,
-            PacketType::SessionLogs,
-            self.handshake_timeout,
-            self.handshake_retries,
-            &mut |frame| pending.push_back(frame.clone()),
-        )?;
+        {
+            let Self {
+                transport,
+                pending_logs,
+                device_id,
+                signing_key,
+                handshake_timeout,
+                handshake_retries,
+                ..
+            } = self;
+            ota::handshake(
+                transport,
+                PacketType::SessionLogs,
+                device_id,
+                signing_key.as_ref(),
+                *handshake_timeout,
+                *handshake_retries,
+                &mut |frame| pending_logs.push_back(frame.clone()),
+            )?;
+        }
         let deadline = if duration == Duration::ZERO {
             None
         } else {
@@ -255,8 +329,15 @@ impl BlNetClient {
     /// # Errors
     /// - See [`ota::flash_firmware_transport`].
     pub fn flash(&mut self, fw: &[u8], opts: &FlashOptions) -> Result<FlashReport, ClientError> {
+        // Inject the client's signing key into the options if not already
+        // set, so a single `set_signing_key` call covers all operations.
+        let mut opts = opts.clone();
+        if opts.signing_key.is_none() {
+            opts.signing_key = self.signing_key.clone();
+        }
         let pending = &mut self.pending_logs;
-        ota::flash_firmware_transport(&self.transport, fw, opts, &mut |frame| {
+        let device_id = self.device_id.clone();
+        ota::flash_firmware_transport(&self.transport, fw, &opts, &device_id, &mut |frame| {
             pending.push_back(frame.clone());
         })
     }
@@ -282,10 +363,18 @@ impl BlNetClient {
         on_progress: &mut dyn FnMut(usize, usize),
         on_status: &mut dyn FnMut(OtaStatus),
     ) -> Result<FlashReport, ClientError> {
+        // Inject the client's signing key into the options if not already
+        // set, so a single `set_signing_key` call covers all operations.
+        let mut opts = opts.clone();
+        if opts.signing_key.is_none() {
+            opts.signing_key = self.signing_key.clone();
+        }
+        let device_id = self.device_id.clone();
         ota::flash_firmware_transport_with_progress(
             &self.transport,
             fw,
-            opts,
+            &opts,
+            &device_id,
             on_log,
             on_progress,
             on_status,
@@ -318,12 +407,22 @@ impl BlNetClient {
     /// # Errors
     /// - `ClientError::Timeout` if no `Ack`.
     pub fn validate_boot(&mut self) -> Result<(), ClientError> {
-        let pending = &mut self.pending_logs;
+        let Self {
+            transport,
+            pending_logs,
+            device_id,
+            signing_key,
+            handshake_timeout,
+            handshake_retries,
+            ..
+        } = self;
         ota::validate_boot_transport(
-            &self.transport,
-            self.handshake_timeout,
-            self.handshake_retries,
-            &mut |frame| pending.push_back(frame.clone()),
+            transport,
+            device_id,
+            signing_key.as_ref(),
+            *handshake_timeout,
+            *handshake_retries,
+            &mut |frame| pending_logs.push_back(frame.clone()),
         )
     }
 
@@ -341,13 +440,53 @@ impl BlNetClient {
     /// - `ClientError::Timeout` if the board does not respond or does not
     ///   acknowledge the validation.
     pub fn validate_boot_if_pending(&mut self) -> Result<bool, ClientError> {
-        let pending = &mut self.pending_logs;
+        let Self {
+            transport,
+            pending_logs,
+            device_id,
+            signing_key,
+            handshake_timeout,
+            handshake_retries,
+            ..
+        } = self;
         ota::validate_boot_if_pending_transport(
-            &self.transport,
-            self.handshake_timeout,
-            self.handshake_retries,
-            &mut |frame| pending.push_back(frame.clone()),
+            transport,
+            device_id,
+            signing_key.as_ref(),
+            *handshake_timeout,
+            *handshake_retries,
+            &mut |frame| pending_logs.push_back(frame.clone()),
         )
+    }
+
+    /// Request a firmware restart (challenge-response authentication with a
+    /// `secure` firmware, direct authorization otherwise). Logs received
+    /// during the exchange are buffered in [`Self::take_pending_logs`].
+    ///
+    /// The client's signing key and device identifier are injected into the
+    /// options when not already set, so a single `set_signing_key` /
+    /// `set_device_id` call covers all operations.
+    ///
+    /// # Errors
+    /// - See [`crate::restart::restart_transport`].
+    pub fn restart(
+        &mut self,
+        opts: &crate::restart::RestartOptions,
+    ) -> Result<crate::restart::RestartOutcome, ClientError> {
+        // Inject the client's signing key and device id into the options if
+        // not already set, so a single `set_signing_key` / `set_device_id`
+        // call covers all operations.
+        let mut opts = opts.clone();
+        if opts.signing_key.is_none() {
+            opts.signing_key = self.signing_key.clone();
+        }
+        if opts.device_id.is_empty() {
+            opts.device_id = self.device_id.clone();
+        }
+        let pending = &mut self.pending_logs;
+        crate::restart::restart_transport(&self.transport, &opts, &mut |frame| {
+            pending.push_back(frame.clone());
+        })
     }
 }
 

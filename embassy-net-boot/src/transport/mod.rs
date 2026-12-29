@@ -10,13 +10,37 @@
 //! is therefore necessary for degraded links. The chunk size in case of
 //! fallback, and the possibility of defining multiple successive fallback
 //! sizes, are the responsibility of the sender implementation (PC) — the
-//! receiver accepts any payload of size less than or equal to its `CHUNK`.
+//! receiver accepts any payload of size less than or equal to its `CHUNK`,
+//! **unless a fallback probe announced an exact size for the expected seq**:
+//! a `Probe` packet (see the `protocol` module doc "Chunk size fallback
+//! probe") records an announcement `(seq, size)` via
+//! [`OrderedReceiver::receive_probe`], and [`OrderedReceiver::receive`]
+//! then rejects any `Data` packet for that seq whose payload length differs
+//! from the announced size (`Error::SizeMismatch`). This prevents a delayed
+//! pre-probe emission (UDP reordering) from being accepted at an obsolete
+//! size while the PC has shrunk the chunk.
 
 use crate::error::Error;
-use crate::protocol::{self, Packet, PacketType, HEADER_SIZE, MAX_RETRIES};
+use crate::protocol::{self, HEADER_SIZE, MAX_RETRIES, Packet, PacketType};
 use byteorder::{ByteOrder, LittleEndian};
-use embassy_net::udp::UdpSocket;
 use embassy_net::IpEndpoint;
+use embassy_net::udp::UdpSocket;
+
+/// Outcome of a packet received while [`ReliableSender`] waits for the ACK
+/// of a chunk (see [`ReliableSender::classify_response`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckVerdict {
+    /// `Ok` carrying the awaited seq: chunk acknowledged, advance.
+    Acked,
+    /// NACK re-requesting the awaited seq: retransmit immediately.
+    Retry,
+    /// NACK carrying the next seq: the peer already accepted the chunk
+    /// (its `Ok` was lost), advance without waiting for the `Ok`.
+    Accepted,
+    /// Anything else (error code, foreign seq, malformed packet): keep
+    /// waiting until the current deadline.
+    Ignore,
+}
 
 /// Reliable stop-and-wait sender.
 ///
@@ -36,10 +60,7 @@ impl<const CHUNK: usize, const RETRANSMIT_MS: u32> ReliableSender<CHUNK, RETRANS
     /// # Parameters
     /// - `peer`: UDP endpoint of the recipient.
     pub fn new(peer: IpEndpoint) -> Self {
-        Self {
-            peer,
-            next: 0,
-        }
+        Self { peer, next: 0 }
     }
 
     /// Endpoint of the destination peer.
@@ -58,15 +79,16 @@ impl<const CHUNK: usize, const RETRANSMIT_MS: u32> ReliableSender<CHUNK, RETRANS
     /// # Errors
     /// - `Error::BufferFull` if `data` is empty, exceeds `CHUNK` bytes, or
     ///   exceeds the protocol maximum payload ([`protocol::MAX_PAYLOAD`]):
-    ///   [`Packet::new`] silently truncates to that maximum, which would lose
+    ///   [`Packet::new`] refuses such payloads, which would otherwise lose
     ///   data while the sequence number advances.
     pub fn build_packet<'a>(&mut self, data: &'a [u8]) -> Result<Packet<'a>, Error> {
         // The payload must fit both the configured chunk and the protocol
-        // maximum: beyond MAX_PAYLOAD, Packet::new truncates silently.
+        // maximum: beyond MAX_PAYLOAD, Packet::new refuses the frame.
         if data.is_empty() || data.len() > CHUNK || data.len() > protocol::MAX_PAYLOAD {
             return Err(Error::BufferFull);
         }
-        let pkt = Packet::new(PacketType::Data, self.next, data);
+        // The length checks above guarantee acceptance by Packet::new.
+        let pkt = Packet::new(PacketType::Data, self.next, data).ok_or(Error::BufferFull)?;
         self.next = protocol::next_seq(self.next);
         Ok(pkt)
     }
@@ -77,6 +99,46 @@ impl<const CHUNK: usize, const RETRANSMIT_MS: u32> ReliableSender<CHUNK, RETRANS
     /// The ACK must carry the same sequence number as the emitted packet.
     pub fn is_ack_for(&self, seq: u32, ack: &Packet) -> bool {
         ack.header.ptype == PacketType::Ok && ack.header.seq == seq
+    }
+
+    /// Classify a packet received from the peer while waiting for the ACK
+    /// of the chunk with sequence `seq`.
+    ///
+    /// - `Ok` carrying `seq` → [`AckVerdict::Acked`].
+    /// - NACK (discriminant `payload == header.seq`, see the `protocol`
+    ///   module doc) re-requesting `seq` → [`AckVerdict::Retry`]: retransmit
+    ///   immediately instead of waiting for the deadline.
+    /// - NACK carrying `next_seq(seq)` → [`AckVerdict::Accepted`]: the peer
+    ///   already accepted the chunk and moved on (its `Ok` was lost);
+    ///   waiting for that `Ok` would end in a timeout despite the
+    ///   acceptance.
+    /// - Anything else (error-code form, foreign seq, malformed payload)
+    ///   → [`AckVerdict::Ignore`].
+    fn classify_response(&self, seq: u32, pkt: &Packet) -> AckVerdict {
+        if self.is_ack_for(seq, pkt) {
+            return AckVerdict::Acked;
+        }
+        if pkt.header.ptype == PacketType::Error {
+            // NACK discriminant: the u32 LE payload equals header.seq. An
+            // error-code packet (header.seq = 0, code >= 1) never satisfies
+            // it, even when the code numerically equals a seq.
+            let val = pkt
+                .payload
+                .get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_le_bytes);
+            if let Some(val) = val
+                && val == pkt.header.seq
+            {
+                if val == seq {
+                    return AckVerdict::Retry;
+                }
+                if val == protocol::next_seq(seq) {
+                    return AckVerdict::Accepted;
+                }
+            }
+        }
+        AckVerdict::Ignore
     }
 
     /// Delay before retransmission (generic const `RETRANSMIT_MS`).
@@ -98,6 +160,15 @@ impl<const CHUNK: usize, const RETRANSMIT_MS: u32> ReliableSender<CHUNK, RETRANS
     /// packets, send each packet, wait for the corresponding "OK" ACK, and
     /// retransmit after `retransmit_ms` if no ACK is received, up to
     /// `max_retries` attempts.
+    ///
+    /// Only packets originating from `peer` are considered (source endpoint
+    /// verification): an ACK or NACK spoofed by a third party is ignored.
+    /// A NACK from the peer is acted upon immediately rather than ignored:
+    /// - re-requesting the current seq → immediate retransmission (bounded
+    ///   by `max_retries` like deadline expirations);
+    /// - carrying the next seq → the peer already accepted the chunk (its
+    ///   OK was lost): the sender advances without waiting for that OK,
+    ///   which would otherwise end in a timeout despite the acceptance.
     ///
     /// # Parameters
     /// - `socket`: shared UDP socket (already bound).
@@ -128,7 +199,9 @@ impl<const CHUNK: usize, const RETRANSMIT_MS: u32> ReliableSender<CHUNK, RETRANS
             let chunk_data = &data[offset..end];
             // Build the packet (advances the sequence).
             let seq = self.next;
-            let pkt = Packet::new(PacketType::Data, seq, chunk_data);
+            // chunk_data.len() <= CHUNK <= CHUNK_SIZE == MAX_PAYLOAD (checked
+            // on entry), so Packet::new accepts the payload.
+            let pkt = Packet::new(PacketType::Data, seq, chunk_data).ok_or(Error::InvalidPacket)?;
             // `wire_size` <= buf.len() because chunk_data.len() <= chunk.
             let wire = pkt.wire_size();
 
@@ -149,59 +222,71 @@ impl<const CHUNK: usize, const RETRANSMIT_MS: u32> ReliableSender<CHUNK, RETRANS
                 .map_err(|_| Error::Timeout)?
                 .map_err(|_| Error::Socket)?;
             let mut deadline = embassy_time::Instant::now() + window;
-            loop {
+            'wait: loop {
                 let now = embassy_time::Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
-                if remaining <= embassy_time::Duration::from_millis(0) {
-                    // Window expired without a valid ACK: retransmission.
-                    retries += 1;
-                    if retries > MAX_RETRIES {
-                        return Err(Error::Timeout);
+                // Retransmit when the window expired, or when a NACK
+                // explicitly re-requests the chunk (see below).
+                let mut retransmit = remaining <= embassy_time::Duration::from_millis(0);
+                if !retransmit {
+                    // Wait for the ACK only until the current deadline: an
+                    // unrecognized packet consumes the remainder of the window
+                    // without re-arming it. The ACK (max HEADER_SIZE + 4 bytes)
+                    // is received into the same buffer; the packet is
+                    // re-serialized before any retransmission.
+                    let ack_wait = embassy_time::with_timeout(
+                        remaining,
+                        socket.recv_from(&mut buf[..HEADER_SIZE + 4]),
+                    );
+                    match ack_wait.await {
+                        Ok(Ok((len, meta))) => {
+                            // Source verification: only the configured peer
+                            // may acknowledge or NACK this chunk. A packet
+                            // from any other endpoint is ignored until the
+                            // same deadline: a spoofed ACK must not advance
+                            // the sender.
+                            if meta.endpoint != self.peer {
+                                continue 'wait;
+                            }
+                            let Some(response) = Packet::read_from(&buf[..len]) else {
+                                continue 'wait;
+                            };
+                            match self.classify_response(seq, &response) {
+                                // ACK received, or chunk already accepted by
+                                // the peer (its Ok was lost): move to the
+                                // next chunk.
+                                AckVerdict::Acked | AckVerdict::Accepted => break 'wait,
+                                // NACK re-requesting this chunk: retransmit
+                                // now rather than waiting for the deadline.
+                                AckVerdict::Retry => retransmit = true,
+                                // Unrecognized packet: keep waiting until the
+                                // same deadline without re-emitting.
+                                AckVerdict::Ignore => continue 'wait,
+                            }
+                        }
+                        // Truncated datagram (larger than rx slice) or receive
+                        // timeout: unrecognized, keep waiting until the same
+                        // deadline (the loop top retransmits once it expires).
+                        Ok(Err(_)) | Err(_) => continue 'wait,
                     }
-                    // Re-serialize: the ACK reception may have overwritten
-                    // the beginning of buf.
-                    {
-                        let tx_slice = buf.get_mut(..wire).ok_or(Error::InvalidPacket)?;
-                        pkt.write_to(tx_slice).ok_or(Error::InvalidPacket)?;
-                    }
-                    embassy_time::with_timeout(
-                        window,
-                        socket.send_to(&buf[..wire], self.peer),
-                    )
+                }
+                // Retransmission (deadline expired or NACK), bounded by
+                // MAX_RETRIES whatever the cause.
+                retries += 1;
+                if retries > MAX_RETRIES {
+                    return Err(Error::Timeout);
+                }
+                // Re-serialize: the ACK reception may have overwritten the
+                // beginning of buf.
+                {
+                    let tx_slice = buf.get_mut(..wire).ok_or(Error::InvalidPacket)?;
+                    pkt.write_to(tx_slice).ok_or(Error::InvalidPacket)?;
+                }
+                embassy_time::with_timeout(window, socket.send_to(&buf[..wire], self.peer))
                     .await
                     .map_err(|_| Error::Timeout)?
                     .map_err(|_| Error::Socket)?;
-                    deadline = embassy_time::Instant::now() + window;
-                    continue;
-                }
-                // Wait for the ACK only until the current deadline: an
-                // unrecognized packet consumes the remainder of the window
-                // without re-arming it. The ACK (max HEADER_SIZE + 4 bytes)
-                // is received into the same buffer; the packet is
-                // re-serialized before any retransmission.
-                let ack_wait = embassy_time::with_timeout(
-                    remaining,
-                    socket.recv_from(&mut buf[..HEADER_SIZE + 4]),
-                );
-                match ack_wait.await {
-                    Ok(Ok((len, _meta))) => {
-                        if let Some(ack) = Packet::read_from(&buf[..len])
-                            && self.is_ack_for(seq, &ack)
-                        {
-                            break; // ACK received, move to the next chunk.
-                        }
-                        // Unrecognized packet: keep waiting until the same
-                        // deadline without re-emitting.
-                    }
-                    Ok(Err(_)) => {
-                        // Truncated datagram (larger than rx slice): unrecognized
-                        // packet, ignore it and wait until the same deadline.
-                    }
-                    Err(_) => {
-                        // Receive timeout: the deadline is reached, the loop
-                        // top handles the retransmission.
-                    }
-                }
+                deadline = embassy_time::Instant::now() + window;
             }
             self.next = protocol::next_seq(self.next);
             offset = end;
@@ -229,6 +314,14 @@ pub struct OrderedReceiver<const CHUNK: usize = 1024> {
     len: usize,
     /// `true` if the buffer contains a chunk ready to be written to flash.
     pending: bool,
+    /// Size announced by a fallback `Probe` packet for the expected seq:
+    /// while set, [`Self::receive`] rejects any `Data` packet for that seq
+    /// whose payload length differs from the announced size
+    /// (`Error::SizeMismatch`), so a delayed pre-probe emission cannot be
+    /// accepted at an obsolete size. Consumed by the acceptance of the
+    /// chunk, cleared by [`Self::rollback_last`], overwritten by a new
+    /// probe.
+    announced: Option<(u32, usize)>,
 }
 
 impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
@@ -240,6 +333,7 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
             buffer: [0u8; CHUNK],
             len: 0,
             pending: false,
+            announced: None,
         }
     }
 
@@ -253,6 +347,15 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
         self.last_accepted
     }
 
+    /// `true` if the buffer holds a chunk awaiting flash write (not yet
+    /// consumed via [`Self::take_for_flash`]).
+    ///
+    /// Used to pace re-acknowledgements: an `Ok` must never be re-emitted
+    /// for a chunk whose flash write has not completed.
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
     /// Process a received packet (CRC already verified by the caller).
     ///
     /// # Return
@@ -264,6 +367,12 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
     /// - `Error::InvalidPacket` if the payload is empty (invalid chunk).
     /// - `Error::BufferFull` if the payload exceeds `CHUNK` or if a previous
     ///   chunk has not yet been consumed via [`Self::take_for_flash`].
+    /// - `Error::SizeMismatch` if a fallback probe announced an exact size
+    ///   for this seq ([`Self::receive_probe`]) and the payload length
+    ///   differs from it: a delayed pre-probe emission (obsolete size) is
+    ///   rejected instead of being accepted while the PC has shrunk the
+    ///   chunk. The announcement stays pending, so the retransmissions at
+    ///   the announced size are still accepted.
     pub fn receive(&mut self, seq: u32, payload: &[u8]) -> Result<Option<u32>, Error> {
         // An empty data chunk is an OTA protocol violation.
         if payload.is_empty() {
@@ -282,12 +391,26 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
         if self.pending {
             return Err(Error::BufferFull);
         }
+        // Stale-size rejection: while a probe announcement is pending for
+        // this seq, only the announced size is accepted. A delayed emission
+        // sent before the probe (UDP reordering) carries the obsolete size
+        // and is rejected here — accepting it would desynchronize the PC
+        // offset, which has already shrunk the chunk.
+        if let Some((announced_seq, announced_size)) = self.announced
+            && announced_seq == seq
+            && payload.len() != announced_size
+        {
+            return Err(Error::SizeMismatch);
+        }
         self.buffer[..payload.len()].copy_from_slice(payload);
         self.len = payload.len();
         self.pending = true;
         let accepted = self.expected;
         self.expected = protocol::next_seq(self.expected);
         self.last_accepted = Some(accepted);
+        // The chunk is accepted at the announced size: the announcement is
+        // consumed (any later packet for this seq is a duplicate anyway).
+        self.announced = None;
         Ok(Some(accepted))
     }
 
@@ -297,6 +420,11 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
     /// is never copied into the buffer: no chunk becomes pending
     /// for flash write. This prevents a control payload (global CRC,
     /// signature) from being written to flash by a later non-control packet.
+    /// The size announcement of a fallback probe is **not** enforced here:
+    /// the PC only emits `Fin` after the last chunk was acknowledged, so no
+    /// announcement can be pending for the `Fin` seq, and a control payload
+    /// (4-byte CRC or 64-byte signature) must never be confused with a chunk
+    /// size. A pending announcement is simply cleared on acceptance.
     ///
     /// # Return
     /// - `Ok(Some(seq))`: packet accepted, `expected` incremented.
@@ -329,17 +457,74 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
         let accepted = self.expected;
         self.expected = protocol::next_seq(self.expected);
         self.last_accepted = Some(accepted);
+        // The expected seq advances: any pending announcement is obsolete.
+        self.announced = None;
         Ok(Some(accepted))
+    }
+
+    /// Process a fallback `Probe` packet: record the announced chunk size
+    /// for the probed seq so that [`Self::receive`] rejects any `Data`
+    /// packet for that seq whose payload length differs from the announced
+    /// size (`Error::SizeMismatch`). The probe itself never becomes a
+    /// pending chunk and never advances `expected`: the caller answers with
+    /// a NACK carrying the expected seq (see the `protocol` module doc
+    /// "Chunk size fallback probe").
+    ///
+    /// # Parameters
+    /// - `seq`: probed sequence number.
+    /// - `payload`: announced chunk size, `u32` LE, exactly 4 bytes.
+    ///
+    /// # Return
+    /// - `Ok(())`: announcement recorded for `seq == expected` (a previous
+    ///   announcement is overwritten).
+    ///
+    /// # Errors
+    /// - `Error::InvalidPacket` if the payload is not exactly 4 bytes or
+    ///   announces a size outside `1..=CHUNK`. No announcement is recorded:
+    ///   a PC that would shrink its chunk on the NACK answer alone falls
+    ///   back to the legacy unprotected behavior.
+    /// - `Error::OutOfOrder` if `seq > expected`.
+    /// - `Error::Duplicate` if `seq < expected`: the probed chunk was
+    ///   already accepted (at its frozen size); the caller re-emits the
+    ///   `Ok` of the last accepted chunk.
+    pub fn receive_probe(&mut self, seq: u32, payload: &[u8]) -> Result<(), Error> {
+        // Strict 4-byte payload carrying the announced size (u32 LE): a
+        // malformed probe is rejected without recording anything.
+        if payload.len() != 4 {
+            return Err(Error::InvalidPacket);
+        }
+        let Some(bytes) = payload.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+            return Err(Error::InvalidPacket);
+        };
+        let announced_size = u32::from_le_bytes(bytes) as usize;
+        // The announced size must be a valid chunk size for this receiver.
+        if announced_size == 0 || announced_size > CHUNK {
+            return Err(Error::InvalidPacket);
+        }
+        if seq < self.expected {
+            return Err(Error::Duplicate);
+        }
+        if seq > self.expected {
+            return Err(Error::OutOfOrder);
+        }
+        // seq == expected: record the announcement. The probe needs no
+        // buffer (it never becomes a pending chunk), so a chunk awaiting
+        // flash write does not prevent the recording.
+        self.announced = Some((seq, announced_size));
+        Ok(())
     }
 
     /// Cancel the last accepted reception: decrement `expected` to allow
     /// retransmission of the same packet after a flash write failure. Does
-    /// nothing if no packet has been accepted yet.
+    /// nothing if no packet has been accepted yet. Any pending probe
+    /// announcement is cleared: after a rollback the PC retransmits the
+    /// same packet at the same size, so no size enforcement is needed.
     pub fn rollback_last(&mut self) {
         if let Some(last) = self.last_accepted {
             self.expected = last;
             self.last_accepted = None;
             self.pending = false;
+            self.announced = None;
         }
     }
 
@@ -363,7 +548,17 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
     ///
     /// The carried sequence number is that of the **last accepted chunk**; if
     /// no chunk has been received yet, emit `seq = 0`.
-    pub fn ack_ok(&self) -> Packet<'static> {
+    ///
+    /// Also used to re-acknowledge a duplicate chunk (retransmission after a
+    /// lost `Ok`): re-emitting this `Ok` lets the sender advance instead of
+    /// retrying until timeout. Callers must only do so once the chunk's
+    /// flash write has completed ([`Self::is_pending`] is `false`).
+    ///
+    /// # Errors
+    /// Returns `None` if the payload exceeds [`protocol::MAX_PAYLOAD`] —
+    /// impossible here (empty payload), kept for signature consistency with
+    /// [`Packet::new`].
+    pub fn ack_ok(&self) -> Option<Packet<'static>> {
         let seq = self.last_accepted.unwrap_or(0);
         Packet::new(PacketType::Ok, seq, &[])
     }
@@ -381,7 +576,12 @@ impl<const CHUNK: usize> OrderedReceiver<CHUNK> {
     /// # Parameters
     /// - `reason`: error reason (ignored, kept for the API).
     /// - `buf`: 4-byte buffer provided by the caller for the payload.
-    pub fn nack<'b>(&self, _reason: Error, buf: &'b mut [u8; 4]) -> Packet<'b> {
+    ///
+    /// # Errors
+    /// Returns `None` if the payload exceeds [`protocol::MAX_PAYLOAD`] —
+    /// impossible here (4-byte payload), kept for signature consistency with
+    /// [`Packet::with_crc`].
+    pub fn nack<'b>(&self, _reason: Error, buf: &'b mut [u8; 4]) -> Option<Packet<'b>> {
         LittleEndian::write_u32(buf, self.expected);
         Packet::with_crc(PacketType::Error, self.expected, buf, crc32fast::hash(buf))
     }
@@ -401,7 +601,10 @@ mod tests {
 
     #[test]
     fn sender_build_packet_advances_seq() {
-        let mut s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         assert_eq!(s.next_seq(), 0);
         let data = [1u8; 32];
         let p = s.build_packet(&data).expect("build");
@@ -415,29 +618,43 @@ mod tests {
 
     #[test]
     fn sender_build_packet_empty_rejected() {
-        let mut s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         assert_eq!(s.build_packet(&[]), Err(Error::BufferFull));
     }
 
     #[test]
     fn sender_build_packet_too_large_rejected() {
-        let mut s = ReliableSender::<16, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut s = ReliableSender::<16, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         let data = [0u8; 17];
         assert_eq!(s.build_packet(&data), Err(Error::BufferFull));
     }
 
     #[test]
     fn sender_build_packet_exact_chunk_ok() {
-        let mut s = ReliableSender::<16, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut s = ReliableSender::<16, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         let data = [0u8; 16];
         assert!(s.build_packet(&data).is_ok());
     }
 
     #[test]
     fn sender_build_packet_beyond_protocol_max_rejected() {
-        // CHUNK larger than the protocol maximum: Packet::new would silently
-        // truncate to MAX_PAYLOAD, so build_packet must refuse first.
-        let mut s = ReliableSender::<{ crate::protocol::MAX_PAYLOAD + 512 }, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        // CHUNK larger than the protocol maximum: Packet::new would refuse
+        // the frame, so build_packet must refuse first.
+        let mut s = ReliableSender::<{ crate::protocol::MAX_PAYLOAD + 512 }, 100>::new(
+            embassy_net::IpEndpoint {
+                addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+                port: 4242,
+            },
+        );
         let exact = [0u8; crate::protocol::MAX_PAYLOAD];
         assert!(s.build_packet(&exact).is_ok());
         let too_large = [0u8; crate::protocol::MAX_PAYLOAD + 1];
@@ -448,7 +665,10 @@ mod tests {
 
     #[test]
     fn sender_seq_wraps() {
-        let mut s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         // Force the sequence to u32::MAX to test the wrap.
         s.next = u32::MAX;
         let data = [1u8; 4];
@@ -459,17 +679,108 @@ mod tests {
 
     #[test]
     fn sender_is_ack_for() {
-        let s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
-        let ack = Packet::new(PacketType::Ok, 5, &[]);
+        let s = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
+        let ack = Packet::new(PacketType::Ok, 5, &[]).expect("empty payload");
         assert!(s.is_ack_for(5, &ack));
         assert!(!s.is_ack_for(4, &ack));
-        let data_pkt = Packet::new(PacketType::Data, 5, &[]);
+        let data_pkt = Packet::new(PacketType::Data, 5, &[]).expect("empty payload");
         assert!(!s.is_ack_for(5, &data_pkt));
+    }
+
+    fn test_sender() -> ReliableSender<64, 100> {
+        ReliableSender::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        })
+    }
+
+    #[test]
+    fn sender_classify_ack_and_foreign_packets() {
+        let s = test_sender();
+        // Ok carrying the awaited seq: acknowledged.
+        let ack = Packet::new(PacketType::Ok, 5, &[]).expect("empty payload");
+        assert_eq!(s.classify_response(5, &ack), AckVerdict::Acked);
+        // Ok with a foreign seq, or a non-Ok packet: ignored.
+        let wrong_seq = Packet::new(PacketType::Ok, 4, &[]).expect("empty payload");
+        assert_eq!(s.classify_response(5, &wrong_seq), AckVerdict::Ignore);
+        let data_pkt = Packet::new(PacketType::Data, 5, &[]).expect("empty payload");
+        assert_eq!(s.classify_response(5, &data_pkt), AckVerdict::Ignore);
+    }
+
+    #[test]
+    fn sender_classify_nack_requeries_current_seq() {
+        let s = test_sender();
+        // NACK re-requesting the awaited seq: immediate retransmission.
+        let b = 5u32.to_le_bytes();
+        let nack = Packet::new(PacketType::Error, 5, &b).expect("4-byte payload");
+        assert_eq!(s.classify_response(5, &nack), AckVerdict::Retry);
+    }
+
+    #[test]
+    fn sender_classify_nack_next_seq_means_accepted() {
+        let s = test_sender();
+        // NACK carrying the next seq: the chunk was accepted (Ok lost).
+        let b = 6u32.to_le_bytes();
+        let nack = Packet::new(PacketType::Error, 6, &b).expect("4-byte payload");
+        assert_eq!(s.classify_response(5, &nack), AckVerdict::Accepted);
+        // Wrap-around: next seq of u32::MAX is 0.
+        let b = 0u32.to_le_bytes();
+        let nack = Packet::new(PacketType::Error, 0, &b).expect("4-byte payload");
+        assert_eq!(s.classify_response(u32::MAX, &nack), AckVerdict::Accepted);
+    }
+
+    #[test]
+    fn sender_classify_nack_foreign_seq_ignored() {
+        let s = test_sender();
+        // NACK carrying any other seq (desync): ignored, the deadline
+        // decides.
+        let b = 9u32.to_le_bytes();
+        let nack = Packet::new(PacketType::Error, 9, &b).expect("4-byte payload");
+        assert_eq!(s.classify_response(5, &nack), AckVerdict::Ignore);
+        let b = 4u32.to_le_bytes();
+        let nack = Packet::new(PacketType::Error, 4, &b).expect("4-byte payload");
+        assert_eq!(s.classify_response(5, &nack), AckVerdict::Ignore);
+    }
+
+    #[test]
+    fn sender_classify_error_code_is_not_a_nack() {
+        let s = test_sender();
+        // Error-code form (header.seq = 0, code >= 1): never a NACK, even
+        // when the code numerically equals the awaited seq (Flash = 7 on a
+        // Data seq 7) — the discriminant is payload == header.seq.
+        let b = Error::Flash.code().to_le_bytes();
+        let err = Packet::new(PacketType::Error, 0, &b).expect("4-byte payload");
+        assert_eq!(s.classify_response(7, &err), AckVerdict::Ignore);
+        // Malformed Error packet (payload shorter than 4 bytes): ignored,
+        // never interpreted as a NACK.
+        let short = Packet::new(PacketType::Error, 5, &[5, 0]).expect("2-byte payload");
+        assert_eq!(s.classify_response(5, &short), AckVerdict::Ignore);
+    }
+
+    #[test]
+    fn receiver_is_pending_tracks_buffer_state() {
+        let mut rx = OrderedReceiver::<64>::new();
+        assert!(!rx.is_pending());
+        let p = [1u8; 10];
+        rx.receive(0, &p).expect("recv 0");
+        assert!(rx.is_pending());
+        rx.take_for_flash().expect("take");
+        assert!(!rx.is_pending());
+        // A control packet never makes the buffer pending.
+        let c = [0xAAu8; 4];
+        rx.receive_control(1, &c).expect("control 1");
+        assert!(!rx.is_pending());
     }
 
     #[test]
     fn sender_accessors() {
-        let s = ReliableSender::<256, 500>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let s = ReliableSender::<256, 500>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         assert_eq!(ReliableSender::<256, 500>::chunk_size(), 256);
         assert_eq!(ReliableSender::<256, 500>::retransmit_ms(), 500);
         assert_eq!(ReliableSender::<256, 500>::max_retries(), MAX_RETRIES);
@@ -633,7 +944,7 @@ mod tests {
         rx.receive(0, &p).expect("recv 0");
         rx.take_for_flash().expect("take");
         rx.receive(1, &p).expect("recv 1");
-        let ack = rx.ack_ok();
+        let ack = rx.ack_ok().expect("empty payload");
         assert_eq!(ack.header.ptype, PacketType::Ok);
         assert_eq!(ack.header.seq, 1); // last received
     }
@@ -644,7 +955,7 @@ mod tests {
         let p = [1u8; 4];
         rx.receive(0, &p).expect("recv 0");
         let mut buf = [0u8; 4];
-        let nack = rx.nack(Error::OutOfOrder, &mut buf);
+        let nack = rx.nack(Error::OutOfOrder, &mut buf).expect("4-byte payload");
         assert_eq!(nack.header.ptype, PacketType::Error);
         assert_eq!(nack.header.seq, 1); // expected number
         assert_eq!(nack.payload, &1u32.to_le_bytes());
@@ -670,6 +981,120 @@ mod tests {
         assert_eq!(rx.expected(), 0);
     }
 
+    // --- Fallback probe: announced size enforcement ---
+
+    #[test]
+    fn receiver_probe_records_announcement() {
+        let mut rx = OrderedReceiver::<64>::new();
+        // Nominal probe: 4-byte LE announced size for the expected seq.
+        assert_eq!(rx.receive_probe(0, &8u32.to_le_bytes()), Ok(()));
+        // The probe neither advances the expected seq nor pends a chunk.
+        assert_eq!(rx.expected(), 0);
+        assert!(!rx.is_pending());
+        // The announced size is accepted.
+        let p = [1u8; 8];
+        assert_eq!(rx.receive(0, &p), Ok(Some(0)));
+        assert_eq!(rx.expected(), 1);
+    }
+
+    #[test]
+    fn receiver_probe_rejects_malformed_payload() {
+        let mut rx = OrderedReceiver::<64>::new();
+        // Wrong payload lengths: 0, 3, 5 bytes.
+        assert_eq!(rx.receive_probe(0, &[]), Err(Error::InvalidPacket));
+        assert_eq!(rx.receive_probe(0, &[0u8; 3]), Err(Error::InvalidPacket));
+        assert_eq!(rx.receive_probe(0, &[0u8; 5]), Err(Error::InvalidPacket));
+        // Announced size out of range: 0 and CHUNK + 1.
+        assert_eq!(rx.receive_probe(0, &0u32.to_le_bytes()), Err(Error::InvalidPacket));
+        assert_eq!(
+            rx.receive_probe(0, &65u32.to_le_bytes()),
+            Err(Error::InvalidPacket)
+        );
+        // No announcement recorded: any size remains acceptable.
+        assert_eq!(rx.expected(), 0);
+        let p = [1u8; 4];
+        assert_eq!(rx.receive(0, &p), Ok(Some(0)));
+    }
+
+    #[test]
+    fn receiver_probe_rejects_out_of_order_and_duplicate() {
+        let mut rx = OrderedReceiver::<64>::new();
+        let p = [1u8; 8];
+        // Probe for a seq above the expected one.
+        assert_eq!(
+            rx.receive_probe(1, &8u32.to_le_bytes()),
+            Err(Error::OutOfOrder)
+        );
+        // Accept chunk 0, then probe it again: duplicate.
+        rx.receive(0, &p).expect("recv 0");
+        assert_eq!(
+            rx.receive_probe(0, &8u32.to_le_bytes()),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(rx.expected(), 1);
+    }
+
+    #[test]
+    fn receiver_rejects_stale_size_after_probe() {
+        // Regression: a delayed pre-probe emission (obsolete size) arrives
+        // after the probe NACK. It must be rejected, not accepted at the
+        // obsolete size while the PC has shrunk the chunk.
+        let mut rx = OrderedReceiver::<64>::new();
+        assert_eq!(rx.receive_probe(0, &8u32.to_le_bytes()), Ok(()));
+        // Stale emission at the obsolete size: rejected, nothing changes.
+        let stale = [0xAAu8; 16];
+        assert_eq!(rx.receive(0, &stale), Err(Error::SizeMismatch));
+        assert_eq!(rx.expected(), 0);
+        assert!(!rx.is_pending());
+        // The announcement stays pending: the announced size is accepted.
+        let fresh = [1u8; 8];
+        assert_eq!(rx.receive(0, &fresh), Ok(Some(0)));
+        rx.take_for_flash().expect("take");
+        // The announcement is consumed: the next seq accepts any size.
+        let small = [2u8; 4];
+        assert_eq!(rx.receive(1, &small), Ok(Some(1)));
+    }
+
+    #[test]
+    fn receiver_probe_announcement_overwritten_by_new_probe() {
+        let mut rx = OrderedReceiver::<64>::new();
+        assert_eq!(rx.receive_probe(0, &8u32.to_le_bytes()), Ok(()));
+        // A new probe for the same seq replaces the previous announcement.
+        assert_eq!(rx.receive_probe(0, &4u32.to_le_bytes()), Ok(()));
+        let eight = [1u8; 8];
+        assert_eq!(rx.receive(0, &eight), Err(Error::SizeMismatch));
+        let four = [1u8; 4];
+        assert_eq!(rx.receive(0, &four), Ok(Some(0)));
+    }
+
+    #[test]
+    fn receiver_rollback_clears_announcement() {
+        let mut rx = OrderedReceiver::<64>::new();
+        assert_eq!(rx.receive_probe(0, &8u32.to_le_bytes()), Ok(()));
+        let p = [1u8; 8];
+        rx.receive(0, &p).expect("recv 0");
+        rx.take_for_flash().expect("take");
+        rx.rollback_last();
+        // After the rollback the PC retransmits at the same size; no
+        // enforcement remains (the announcement was consumed anyway).
+        assert_eq!(rx.expected(), 0);
+        let small = [1u8; 4];
+        assert_eq!(rx.receive(0, &small), Ok(Some(0)));
+    }
+
+    #[test]
+    fn receiver_control_clears_announcement() {
+        let mut rx = OrderedReceiver::<64>::new();
+        assert_eq!(rx.receive_probe(0, &8u32.to_le_bytes()), Ok(()));
+        // A control packet at the expected seq is accepted without size
+        // enforcement and clears the announcement.
+        let c = [0xAAu8; 4];
+        assert_eq!(rx.receive_control(0, &c), Ok(Some(0)));
+        assert_eq!(rx.expected(), 1);
+        let small = [1u8; 4];
+        assert_eq!(rx.receive(1, &small), Ok(Some(1)));
+    }
+
     // --- Acceptance criterion: disorder reordered, lost packet retransmitted ---
 
     #[test]
@@ -689,14 +1114,20 @@ mod tests {
     fn acceptance_lost_packet_retransmitted_via_sender() {
         // Simulate: the sender sends seq 0, the packet is "lost" (no ACK),
         // it retransmits seq 0, the receiver accepts it.
-        let mut tx = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut tx = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         let mut rx = OrderedReceiver::<64>::new();
         let data = [0x55u8; 16];
         // First send.
         let pkt0 = tx.build_packet(&data).expect("build 0");
         assert_eq!(pkt0.header.seq, 0);
         // "Lost": no ACK. Reset the seq to retransmit.
-        let mut tx2 = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint { addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192,168,0,1)), port: 4242 });
+        let mut tx2 = ReliableSender::<64, 100>::new(embassy_net::IpEndpoint {
+            addr: embassy_net::IpAddress::Ipv4(embassy_net::Ipv4Address::new(192, 168, 0, 1)),
+            port: 4242,
+        });
         tx2.next = 0; // retransmission of the same packet
         let pkt0_re = tx2.build_packet(&data).expect("rebuild 0");
         assert_eq!(pkt0_re.header.seq, 0);

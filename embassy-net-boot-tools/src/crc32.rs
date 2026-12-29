@@ -91,7 +91,7 @@ mod tests {
             &[0xAAu8; 1024],
             &[0u8; 1023],
         ] {
-            let pkt = Packet::new(PacketType::Data, 7, payload);
+            let pkt = Packet::new(PacketType::Data, 7, payload).expect("payload within MAX_PAYLOAD");
             assert_eq!(pkt.header.crc, crc32_ieee(payload));
             assert_eq!(pkt.header.len as usize, payload.len());
         }

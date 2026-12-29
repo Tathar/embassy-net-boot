@@ -44,7 +44,9 @@
 //! 3. PC → board: `Data` packets (seq = 0, 1, 2…), payload = firmware chunk of
 //!    `CHUNK` bytes (1024 max). Each packet is acknowledged by an `Ok` packet
 //!    carrying the same seq, emitted **after** writing the chunk to flash
-//!    (stop-and-wait pacing).
+//!    (stop-and-wait pacing). If that `Ok` is lost, the PC retransmits the
+//!    chunk and the board **re-emits the same `Ok`** (duplicate of an
+//!    already-written chunk), so the transfer recovers without timeout.
 //! 4. PC → board: `Fin` packet whose payload contains the global CRC-32 of the
 //!    firmware in `u32` little-endian (4 bytes) — or, with the `secure`
 //!    feature, the 64-byte Ed25519 signature of the firmware's SHA-512 digest,
@@ -66,6 +68,88 @@
 //!    signature is valid, otherwise `Error` (payload = error code `u32` LE,
 //!    `header.seq` = 0, see the discriminant below).
 //!
+//! ## Chunk size fallback probe (`Probe`)
+//!
+//! When the PC switches to a smaller chunk size (link-quality fallback), an
+//! emission sent *before* the switch but delayed by the network (UDP
+//! reordering) can reach the board after its NACK. Without a guard, the
+//! board would accept it at the obsolete size while the PC has shrunk the
+//! chunk, desynchronizing the PC/board offsets (the PC sums the shrunk size
+//! on a later resync). The `Probe` packet closes this hazard:
+//!
+//! 1. PC → board: `Probe` (seq = the in-flight chunk, payload = the exact
+//!    size in bytes of the next emission for this seq, `u32` LE, 4 bytes).
+//! 2. Board records the announcement `(seq, size)` and answers with a NACK
+//!    carrying its expected seq (same discriminant as any NACK:
+//!    `payload == header.seq`). A probe for a seq below the expected one is
+//!    a duplicate: the board re-emits the `Ok` of the last accepted chunk
+//!    (the probed chunk was already accepted at its frozen size).
+//! 3. While the announcement is pending, any `Data` packet for that seq
+//!    whose payload length differs from the announced size is rejected with
+//!    a NACK (`Error::SizeMismatch`, reason not carried by the NACK form):
+//!    a delayed pre-probe emission can no longer be accepted at an obsolete
+//!    size. The announcement is consumed by the acceptance of the chunk (or
+//!    cleared by a session reset or a flash-write rollback).
+//!
+//! A PC that receives no exploitable answer keeps the frozen size for the
+//! in-flight chunk (safe default): if the probe reached the board but its
+//! answer was lost, the board rejects the frozen-size retransmissions and
+//! the transfer ends in a safe `Timeout` rather than a desynchronization.
+//!
+//! ## Restart flow (`RestartRequest`)
+//!
+//! 1. PC → board: `RestartRequest` (payload = device identifier with the
+//!    `device-id` feature, empty otherwise).
+//! 2. With the `secure` feature and a client not yet authenticated, board →
+//!    PC: `SessionChallenge` (payload = 32-byte challenge). The challenge is
+//!    `SHA-512(seed_de_boot || now_ms)[..32]`, where `seed_de_boot` is drawn
+//!    once at boot from the hardware TRNG (mandatory `NetBootServer::new`
+//!    parameter) and `now_ms` is the embassy-time monotonic clock
+//!    (`Instant::now()`, fed by the `run()` loop) — not an operation counter
+//!    (RAM only, no flash write). If the client is already authenticated
+//!    (session-level), the board skips to step 4. Without `secure`, the
+//!    board also skips to step 4 (trusted network).
+//! 3. PC → board: `SessionSignature` (payload = 64-byte Ed25519 signature).
+//!    The signed message is the SHA-512 digest of
+//!    `challenge || command_type` (see
+//!    [`encode_session_signature_message`]; `command_type` is the
+//!    `RestartRequest` packet byte `0x50`), verified with the public key
+//!    compiled into the firmware. The device identifier is not bound into
+//!    the signature: with the `device-id` feature it is enforced by the
+//!    payload check of step 1, before the challenge is emitted. The challenge is single-use
+//!    ([`SESSION_CHALLENGE_TIMEOUT_MS`] deadline) and consumed by any
+//!    signature attempt.
+//! 4. Board → PC: `Ok` (same seq as the signature/request) if the signature
+//!    is valid — or directly in non-secure mode or for an authenticated
+//!    client —, otherwise `Error` (error-code form, e.g.
+//!    `Error::BadSignature`). On failure: no restart, the attempt is logged.
+//! 5. PC → board: `Ack` carrying the `Ok` seq. This step only guarantees
+//!    that the acknowledgement was drained by the network stack before the
+//!    reset. If the `Ack` does not arrive within
+//!    [`RESTART_ACK_TIMEOUT_MS`], the board restarts anyway: authentication
+//!    already succeeded.
+//! 6. Board restarts (watchdog or system reset, performed by the caller
+//!    after `RunExit::RestartRequested`).
+//!
+//! ## Device identifier (`device-id` feature)
+//!
+//! When the firmware is compiled with the `device-id` feature, a device
+//! identifier (mandatory `NetBootServer::new` parameter, at most
+//! [`MAX_DEVICE_ID_LEN`] bytes) is verified in **every session-opening
+//! request**:
+//!
+//! - `SessionLogs` and `RestartRequest` carry the identifier as their whole
+//!   payload;
+//! - `SessionOta` carries `[candidate (8 bytes, optional)] || device_id` —
+//!   the firmware knows its own identifier length, so the split is
+//!   unambiguous.
+//!
+//! A request whose identifier is absent or different is refused with
+//! `Error::BadState` (error-code form) before any state change. Intra-session
+//! frames (`Data`, `Fin`, `Keepalive`, `Validate`) are not checked: they
+//! inherit the session opened by an identifier-verified request. Without the
+//! feature, request payloads are interpreted as before (identifier ignored).
+//!
 //! ## NACK vs error code discriminant
 //!
 //! An `Error` packet carries a `u32` LE payload with two possible meanings,
@@ -73,7 +157,11 @@
 //!
 //! - **NACK** (retransmission request): `header.seq` **and** payload both
 //!   carry the expected sequence number. Emitted when a `Data`/`Fin` packet
-//!   is rejected (out of order, duplicate, empty payload, buffer full).
+//!   is rejected (out of order, empty payload, buffer full, or duplicate of
+//!   a chunk still awaiting flash write). A duplicate of an **already
+//!   written** chunk is not NACKed: the board re-emits the `Ok` of the last
+//!   accepted chunk, so a sender whose `Ok` was lost can advance instead of
+//!   retrying until timeout.
 //! - **Error code**: `header.seq` is **0** and the payload is the error code
 //!   ([`crate::error::Error::code`], always ≥ 1; code 0 is reserved and
 //!   never emitted). Emitted when a packet was accepted but its processing
@@ -168,6 +256,51 @@ pub const VALIDATE_TIMEOUT_MS: u32 = 60_000;
 /// Payload of the `SessionOta` ACK when the firmware awaits `Validate`.
 pub const BOOT_PENDING_MARKER: [u8; 4] = *b"BOOT";
 
+/// Maximum length of the device identifier carried in session-opening
+/// request payloads (`device-id` feature). The identifier length is enforced
+/// statically at compile time by `NetBootServer::new` (const generic array
+/// parameter, 1..=MAX_DEVICE_ID_LEN).
+pub const MAX_DEVICE_ID_LEN: usize = 16;
+
+/// Maximum wait for the PC acknowledgement of the restart `Ok`, in
+/// milliseconds. Past this delay without an `Ack`, the board restarts
+/// anyway: the authentication already succeeded and the wait only serves to
+/// drain the acknowledgement from the network stack.
+pub const RESTART_ACK_TIMEOUT_MS: u32 = 2_000;
+
+/// Size of a session challenge in bytes (payload of `SessionChallenge`).
+pub const SESSION_CHALLENGE_SIZE: usize = 32;
+
+/// Size of a session Ed25519 signature in bytes (payload of
+/// `SessionSignature`).
+pub const SESSION_SIGNATURE_SIZE: usize = 64;
+
+/// Command type byte included in the signed session-logs message (the
+/// `SessionLogs` packet type): prevents reuse of a signature from another
+/// command.
+pub const SESSION_LOGS_COMMAND_TYPE: u8 = 0x01;
+
+/// Command type byte included in the signed session-OTA message (the
+/// `SessionOta` packet type): prevents reuse of a signature from another
+/// command.
+pub const SESSION_OTA_COMMAND_TYPE: u8 = 0x02;
+
+/// Maximum size of a session signed message: `challenge || command_type`.
+/// The device identifier is NOT bound into the signature: a firmware
+/// compiled without the `device-id` feature cannot know the identifier
+/// length and could not verify a signature binding it. The identifier
+/// remains enforced, when the feature is enabled, by the payload check of
+/// every session-opening request (before any challenge is emitted).
+pub const SESSION_MESSAGE_MAX: usize = SESSION_CHALLENGE_SIZE + 1;
+
+/// Validity window of a session challenge, in milliseconds. A signature
+/// received after this delay is rejected (single-use, short-lived challenge).
+pub const SESSION_CHALLENGE_TIMEOUT_MS: u32 = 5_000;
+
+/// Minimum interval between two session challenge emissions, in
+/// milliseconds (rate limiting against spam).
+pub const SESSION_CHALLENGE_MIN_INTERVAL_MS: u32 = 1_000;
+
 /// Return the useful length of an image after truncation of trailing `0xFF`.
 ///
 /// `0xFF` bytes located before the last non-erased byte are preserved. This
@@ -227,6 +360,47 @@ pub fn decode_candidate(payload: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from_le_bytes(len), u32::from_le_bytes(crc)))
 }
 
+/// Encode the message signed by the PC in the session challenge-response
+/// (`SessionSignature` packet): `challenge || command_type`.
+///
+/// Binding the command type ([`SESSION_LOGS_COMMAND_TYPE`] or
+/// [`SESSION_OTA_COMMAND_TYPE`]) to the challenge prevents replaying a
+/// signature captured for another command. The device identifier is
+/// deliberately NOT part of the signed message: a firmware without the
+/// `device-id` feature ignores the identifier carried in request payloads
+/// and cannot know its length, so binding it would make any client
+/// presenting an identifier fail verification (`BadSignature`). When the
+/// feature is enabled, the identifier is enforced by the payload check
+/// performed before the challenge is emitted. The Ed25519 signature itself
+/// covers the SHA-512 digest of this message (same convention as the OTA
+/// `Fin` signature).
+///
+/// # Parameters
+/// - `out`: destination buffer ([`SESSION_MESSAGE_MAX`] bytes suffice).
+/// - `challenge`: 32-byte challenge received in `SessionChallenge`.
+/// - `command_type`: session command type byte ([`SESSION_LOGS_COMMAND_TYPE`]
+///   or [`SESSION_OTA_COMMAND_TYPE`]).
+///
+/// # Return
+/// The encoded message slice, or `None` if `out` is too small.
+pub fn encode_session_signature_message<'a>(
+    out: &'a mut [u8],
+    challenge: &[u8; SESSION_CHALLENGE_SIZE],
+    command_type: u8,
+) -> Option<&'a [u8]> {
+    let total = SESSION_CHALLENGE_SIZE + 1;
+    let b = out.get_mut(..total)?;
+    // Fixed layout: challenge, then the command type byte — identical on
+    // the firmware and PC sides.
+    if let Some(dst) = b.get_mut(..SESSION_CHALLENGE_SIZE) {
+        dst.copy_from_slice(challenge);
+    }
+    if let Some(dst) = b.get_mut(SESSION_CHALLENGE_SIZE..SESSION_CHALLENGE_SIZE + 1) {
+        dst[0] = command_type;
+    }
+    out.get(..total)
+}
+
 /// Types of packets exchanged on the UDP stream.
 ///
 /// Each variant corresponds to a role in the protocol (session opening,
@@ -234,10 +408,13 @@ pub fn decode_candidate(payload: &[u8]) -> Option<(u32, u32)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PacketType {
-    /// Log session opening request (PC → crate).
+    /// Log session opening request (PC → crate). With the `device-id`
+    /// feature, the payload carries the device identifier.
     SessionLogs = 0x01,
     /// OTA session opening request (PC → crate). For a flash, the payload is
-    /// [`encode_candidate`]; empty for a probe or `Validate`.
+    /// [`encode_candidate`]; empty for a probe or `Validate`. With the
+    /// `device-id` feature, the device identifier trails the payload
+    /// (`[candidate] || device_id`).
     SessionOta = 0x02,
     /// Generic acknowledgement / initial OTA ACK (empty payload).
     Ack = 0x10,
@@ -263,6 +440,15 @@ pub enum PacketType {
     /// carrying the same `seq`; the board re-emits it until acknowledgement
     /// (bounded attempts).
     OtaStatus = 0x22,
+    /// Fallback probe (PC → board): the payload is the announced chunk size
+    /// for the probed `seq` (`u32` LE, exactly 4 bytes). The board records
+    /// the announcement and answers with a NACK carrying its expected seq;
+    /// until that seq is accepted, any `Data` packet whose payload length
+    /// differs from the announced size is rejected (`Error::SizeMismatch`),
+    /// which prevents a delayed pre-probe emission (UDP reordering) from
+    /// being accepted at an obsolete size while the PC has shrunk the chunk
+    /// (see the module doc "Chunk size fallback probe").
+    Probe = 0x23,
     /// `defmt` log packet (payload = serialized frame, not acknowledged). The
     /// `seq` field is a log line number (incremented for each frame, even
     /// lost): allows reordering logs and detecting missing ones.
@@ -278,6 +464,24 @@ pub enum PacketType {
     /// global CRC of the `Fin` packet (or the Ed25519 signature of the SHA-512
     /// digest with `secure`).
     Validate = 0x41,
+    /// Restart request (PC → board). With `secure`, the board responds
+    /// `SessionChallenge` if the client is not yet authenticated; without
+    /// `secure`, it authorizes the restart directly with `Ok` (trusted
+    /// network). With the `device-id` feature, the payload carries the
+    /// device identifier.
+    RestartRequest = 0x50,
+    /// Session challenge (board → PC, `secure` mode only): payload = 32-byte
+    /// challenge (`SHA-512(seed_de_boot || now_ms)[..32]`). Emitted in
+    /// response to a `SessionLogs` or `SessionOta` request when the `secure`
+    /// feature is active, before the session is opened.
+    SessionChallenge = 0x53,
+    /// Session challenge signature (PC → board, `secure` mode only): payload
+    /// = 64-byte Ed25519 signature of the SHA-512 digest of
+    /// `challenge || session_command_type` (see
+    /// [`encode_session_signature_message`]); the device identifier is not
+    /// bound into the signature. The board responds `Ack` (session
+    /// opened) if valid, `Error` otherwise.
+    SessionSignature = 0x54,
 }
 
 impl PacketType {
@@ -296,9 +500,13 @@ impl PacketType {
             0x20 => Some(Self::Data),
             0x21 => Some(Self::Fin),
             0x22 => Some(Self::OtaStatus),
+            0x23 => Some(Self::Probe),
             0x30 => Some(Self::Log),
             0x40 => Some(Self::Keepalive),
             0x41 => Some(Self::Validate),
+            0x50 => Some(Self::RestartRequest),
+            0x53 => Some(Self::SessionChallenge),
+            0x54 => Some(Self::SessionSignature),
             _ => None,
         }
     }
@@ -431,40 +639,53 @@ pub struct Packet<'a> {
 impl<'a> Packet<'a> {
     /// Build a frame from a type, sequence number, and payload. The CRC is
     /// computed automatically on the payload.
-    pub fn new(ptype: PacketType, seq: u32, payload: &'a [u8]) -> Self {
-        // Truncate the payload to MAX_PAYLOAD and compute the CRC on the
-        // actually transmitted part (len/crc/payload consistency guaranteed).
-        let len = payload.len().min(MAX_PAYLOAD);
-        let truncated = &payload[..len];
-        let crc = crc32fast::hash(truncated);
-        Self {
+    ///
+    /// # Errors
+    /// Returns `None` if the payload exceeds [`MAX_PAYLOAD`] bytes: the
+    /// frame would not fit the protocol maximum, and silently truncating it
+    /// would lose data while the sequence number advances.
+    pub fn new(ptype: PacketType, seq: u32, payload: &'a [u8]) -> Option<Self> {
+        // Refuse (never truncate) payloads beyond the protocol maximum: a
+        // truncated frame would lose data silently.
+        if payload.len() > MAX_PAYLOAD {
+            return None;
+        }
+        let crc = crc32fast::hash(payload);
+        Some(Self {
             header: Header {
                 magic: MAGIC,
                 version: VERSION,
                 ptype,
                 seq,
-                len: len as u16,
+                len: payload.len() as u16,
                 crc,
             },
-            payload: truncated,
-        }
+            payload,
+        })
     }
 
     /// Build a frame preserving an explicit CRC (useful for propagating a
     /// global CRC in a FIN packet, for example).
-    pub fn with_crc(ptype: PacketType, seq: u32, payload: &'a [u8], crc: u32) -> Self {
-        let len = payload.len().min(MAX_PAYLOAD);
-        Self {
+    ///
+    /// # Errors
+    /// Returns `None` if the payload exceeds [`MAX_PAYLOAD`] bytes (same
+    /// reason as [`Packet::new`]).
+    pub fn with_crc(ptype: PacketType, seq: u32, payload: &'a [u8], crc: u32) -> Option<Self> {
+        // Same refusal rule as `new`: no silent truncation.
+        if payload.len() > MAX_PAYLOAD {
+            return None;
+        }
+        Some(Self {
             header: Header {
                 magic: MAGIC,
                 version: VERSION,
                 ptype,
                 seq,
-                len: len as u16,
+                len: payload.len() as u16,
                 crc,
             },
-            payload: &payload[..len],
-        }
+            payload,
+        })
     }
 
     /// Total serialized size (header + payload).
@@ -484,13 +705,15 @@ impl<'a> Packet<'a> {
         Some(())
     }
 
-    /// Deserialize a frame from a buffer of at least `HEADER_SIZE` bytes.
+    /// Deserialize a frame from a buffer containing exactly one frame
+    /// (header + payload, no trailing byte).
     ///
     /// Verifies the magic, version, consistency of the declared length with
     /// the actual buffer size, and the payload CRC.
     ///
     /// # Errors
-    /// - `None` if the buffer is too short, malformed, or if the CRC is
+    /// - `None` if the buffer is too short, malformed, carries trailing
+    ///   bytes after the payload (not covered by the CRC), or if the CRC is
     ///   invalid.
     pub fn read_from(buf: &'a [u8]) -> Option<Self> {
         let header = Header::read_from(buf)?;
@@ -500,7 +723,12 @@ impl<'a> Packet<'a> {
         if payload_len > MAX_PAYLOAD {
             return None;
         }
-        let payload = buf.get(HEADER_SIZE..HEADER_SIZE + payload_len)?;
+        // The datagram must contain exactly one frame: any trailing byte
+        // would escape the CRC coverage and could smuggle unverified data.
+        if buf.len() != HEADER_SIZE + payload_len {
+            return None;
+        }
+        let payload = buf.get(HEADER_SIZE..)?;
         let crc = crc32fast::hash(payload);
         if crc != header.crc {
             return None;
@@ -553,7 +781,8 @@ mod tests {
     #[test]
     fn packet_type_roundtrip() {
         for v in [
-            0x01u8, 0x02, 0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x30, 0x40, 0x41,
+            0x01u8, 0x02, 0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x23, 0x30, 0x40, 0x41, 0x50, 0x53,
+            0x54,
         ] {
             let pt = PacketType::from_u8(v).expect("known type");
             assert_eq!(pt.to_u8(), v);
@@ -631,7 +860,7 @@ mod tests {
 
     #[test]
     fn packet_roundtrip_empty_payload() {
-        let p = Packet::new(PacketType::Keepalive, 42, &[]);
+        let p = Packet::new(PacketType::Keepalive, 42, &[]).expect("empty payload");
         assert_eq!(p.header.len, 0);
         assert_eq!(p.header.crc, crc32fast::hash(&[]));
         let mut buf = [0u8; HEADER_SIZE];
@@ -644,7 +873,7 @@ mod tests {
     #[test]
     fn packet_roundtrip_with_payload() {
         let payload = [0xAAu8; 256];
-        let p = Packet::new(PacketType::Data, 7, &payload);
+        let p = Packet::new(PacketType::Data, 7, &payload).expect("256-byte payload");
         assert_eq!(p.header.len as usize, payload.len());
         assert_eq!(p.wire_size(), HEADER_SIZE + 256);
         let mut buf = [0u8; HEADER_SIZE + 256];
@@ -657,7 +886,7 @@ mod tests {
     #[test]
     fn packet_bad_crc_rejected() {
         let payload = [1u8, 2, 3, 4];
-        let p = Packet::new(PacketType::Data, 1, &payload);
+        let p = Packet::new(PacketType::Data, 1, &payload).expect("4-byte payload");
         let mut buf = [0u8; HEADER_SIZE + 4];
         p.write_to(&mut buf).expect("write");
         buf[HEADER_SIZE] ^= 0xFF;
@@ -667,7 +896,7 @@ mod tests {
     #[test]
     fn packet_len_mismatch_rejected() {
         let payload = [0u8; 10];
-        let p = Packet::new(PacketType::Data, 0, &payload);
+        let p = Packet::new(PacketType::Data, 0, &payload).expect("10-byte payload");
         let mut buf = [0u8; HEADER_SIZE + 10];
         p.write_to(&mut buf).expect("write");
         let short = &buf[..HEADER_SIZE + 5];
@@ -677,7 +906,7 @@ mod tests {
     #[test]
     fn packet_write_too_small() {
         let payload = [0u8; 100];
-        let p = Packet::new(PacketType::Data, 0, &payload);
+        let p = Packet::new(PacketType::Data, 0, &payload).expect("100-byte payload");
         let mut buf = [0u8; HEADER_SIZE + 50];
         assert_eq!(p.write_to(&mut buf), None);
     }
@@ -685,9 +914,44 @@ mod tests {
     #[test]
     fn packet_with_explicit_crc() {
         let payload = [9u8; 8];
-        let p = Packet::with_crc(PacketType::Fin, 99, &payload, 0xCAFE_BABE);
+        let p = Packet::with_crc(PacketType::Fin, 99, &payload, 0xCAFE_BABE).expect("8-byte payload");
         assert_eq!(p.header.crc, 0xCAFE_BABE);
         assert_eq!(p.header.len as usize, 8);
+    }
+
+    #[test]
+    fn packet_new_rejects_oversized_payload() {
+        // Boundary: exactly MAX_PAYLOAD is accepted, MAX_PAYLOAD + 1 is
+        // refused (no silent truncation).
+        let exact = [0u8; MAX_PAYLOAD];
+        let p = Packet::new(PacketType::Data, 0, &exact).expect("exact MAX_PAYLOAD");
+        assert_eq!(p.header.len as usize, MAX_PAYLOAD);
+        assert_eq!(p.payload.len(), MAX_PAYLOAD);
+        let oversized = [0u8; MAX_PAYLOAD + 1];
+        assert_eq!(Packet::new(PacketType::Data, 0, &oversized), None);
+    }
+
+    #[test]
+    fn packet_with_crc_rejects_oversized_payload() {
+        let exact = [0u8; MAX_PAYLOAD];
+        assert!(Packet::with_crc(PacketType::Fin, 0, &exact, 0x1234).is_some());
+        let oversized = [0u8; MAX_PAYLOAD + 1];
+        assert_eq!(Packet::with_crc(PacketType::Fin, 0, &oversized, 0x1234), None);
+    }
+
+    #[test]
+    fn packet_read_rejects_trailing_bytes() {
+        // A valid frame followed by extra bytes not covered by the CRC must
+        // be rejected: the datagram must contain exactly one frame.
+        let payload = [1u8, 2, 3, 4];
+        let p = Packet::new(PacketType::Data, 1, &payload).expect("4-byte payload");
+        let mut buf = [0u8; HEADER_SIZE + 4 + 8];
+        p.write_to(&mut buf[..HEADER_SIZE + 4]).expect("write");
+        // Trailing garbage after the payload.
+        buf[HEADER_SIZE + 4] = 0xFF;
+        assert_eq!(Packet::read_from(&buf), None);
+        // The exact frame remains accepted.
+        assert!(Packet::read_from(&buf[..HEADER_SIZE + 4]).is_some());
     }
 
     #[test]
@@ -708,5 +972,38 @@ mod tests {
     fn packet_read_too_small() {
         let buf = [0u8; 5];
         assert_eq!(Packet::read_from(&buf), None);
+    }
+
+    #[test]
+    fn session_message_encoding_boundaries() {
+        let challenge = [0xAAu8; SESSION_CHALLENGE_SIZE];
+        // Nominal: logs command.
+        let mut buf = [0u8; SESSION_MESSAGE_MAX];
+        let msg =
+            encode_session_signature_message(&mut buf, &challenge, SESSION_LOGS_COMMAND_TYPE)
+                .expect("logs");
+        assert_eq!(msg.len(), SESSION_CHALLENGE_SIZE + 1);
+        assert_eq!(&msg[..SESSION_CHALLENGE_SIZE], &challenge);
+        assert_eq!(msg[SESSION_CHALLENGE_SIZE], SESSION_LOGS_COMMAND_TYPE);
+        // OTA command type.
+        let msg =
+            encode_session_signature_message(&mut buf, &challenge, SESSION_OTA_COMMAND_TYPE)
+                .expect("ota");
+        assert_eq!(msg[SESSION_CHALLENGE_SIZE], SESSION_OTA_COMMAND_TYPE);
+        // The message never carries a device identifier: its size is fixed.
+        assert_eq!(msg.len(), SESSION_MESSAGE_MAX);
+        // Buffer too small: one byte short of challenge || command_type.
+        let mut small = [0u8; SESSION_CHALLENGE_SIZE];
+        assert_eq!(
+            encode_session_signature_message(&mut small, &challenge, SESSION_LOGS_COMMAND_TYPE),
+            None
+        );
+    }
+
+    #[test]
+    fn session_constants_are_consistent() {
+        assert_eq!(SESSION_LOGS_COMMAND_TYPE, PacketType::SessionLogs.to_u8());
+        assert_eq!(SESSION_OTA_COMMAND_TYPE, PacketType::SessionOta.to_u8());
+        assert_eq!(SESSION_MESSAGE_MAX, SESSION_CHALLENGE_SIZE + 1);
     }
 }

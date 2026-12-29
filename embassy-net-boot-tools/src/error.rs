@@ -25,7 +25,7 @@ pub enum ClientError {
     /// `secure` mode requested without an Ed25519 signature provided.
     SignatureMissing,
     /// Error code reported by the board in an `Error` packet (stable codes
-    /// 1..=14 defined by `embassy_net_boot::error::Error::code`).
+    /// 1..=15 defined by `embassy_net_boot::error::Error::code`).
     Remote(u32),
     /// Unexpected response from the board (packet type or sequence number).
     UnexpectedPacket {
@@ -83,7 +83,10 @@ impl fmt::Display for ClientError {
                 None => write!(f, "remote error {code} (unknown code)"),
             },
             ClientError::UnexpectedPacket { expected, received } => {
-                write!(f, "unexpected packet: expected {expected}, received {received}")
+                write!(
+                    f,
+                    "unexpected packet: expected {expected}, received {received}"
+                )
             }
             ClientError::Decode(msg) => write!(f, "decoding error: {msg}"),
         }
@@ -105,7 +108,7 @@ impl From<std::io::Error> for ClientError {
     }
 }
 
-/// Stable name of a remote error code (codes 1..=14 defined by
+/// Stable name of a remote error code (codes 1..=15 defined by
 /// `embassy_net_boot::error::Error::code`, transmitted as `u32` LE in the payload
 /// of an `Error` packet).
 ///
@@ -113,7 +116,7 @@ impl From<std::io::Error> for ClientError {
 /// - `code`: remote numeric code.
 ///
 /// # Return
-/// - `Some(name)` if `code` is a known code (1..=14).
+/// - `Some(name)` if `code` is a known code (1..=15).
 /// - `None` otherwise.
 pub fn remote_error_name(code: u32) -> Option<&'static str> {
     Some(match code {
@@ -131,6 +134,7 @@ pub fn remote_error_name(code: u32) -> Option<&'static str> {
         12 => "FlashOther",
         13 => "SameFirmware",
         14 => "InvalidActiveRange",
+        15 => "BadSignature",
         _ => return None,
     })
 }
@@ -141,7 +145,7 @@ mod tests {
 
     /// Verify the name of all known remote codes.
     #[test]
-    fn remote_codes_1_to_14() {
+    fn remote_codes_1_to_15() {
         let names = [
             "BufferFull",
             "Timeout",
@@ -157,6 +161,7 @@ mod tests {
             "FlashOther",
             "SameFirmware",
             "InvalidActiveRange",
+            "BadSignature",
         ];
         for (i, name) in names.iter().enumerate() {
             assert_eq!(remote_error_name(i as u32 + 1), Some(*name));
@@ -166,7 +171,7 @@ mod tests {
     #[test]
     fn codes_out_of_range() {
         assert_eq!(remote_error_name(0), None);
-        assert_eq!(remote_error_name(15), None);
+        assert_eq!(remote_error_name(16), None);
         assert_eq!(remote_error_name(u32::MAX), None);
     }
 
@@ -178,27 +183,40 @@ mod tests {
         assert!(ClientError::SameFirmware.to_string().contains("identical"));
         assert!(ClientError::Remote(4).to_string().contains("BadCrc"));
         assert!(ClientError::Remote(9).to_string().contains("BadState"));
-        assert!(ClientError::Remote(10)
-            .to_string()
-            .contains("FlashNotAligned"));
-        assert!(ClientError::Remote(11)
-            .to_string()
-            .contains("FlashOutOfBounds"));
+        assert!(
+            ClientError::Remote(10)
+                .to_string()
+                .contains("FlashNotAligned")
+        );
+        assert!(
+            ClientError::Remote(11)
+                .to_string()
+                .contains("FlashOutOfBounds")
+        );
         assert!(ClientError::Remote(12).to_string().contains("FlashOther"));
         assert!(ClientError::Remote(13).to_string().contains("SameFirmware"));
-        assert!(ClientError::Remote(14)
-            .to_string()
-            .contains("InvalidActiveRange"));
-        assert!(ClientWarning::InvalidActiveRange
-            .to_string()
-            .contains("flash allowed"));
+        assert!(
+            ClientError::Remote(14)
+                .to_string()
+                .contains("InvalidActiveRange")
+        );
+        assert!(ClientError::Remote(15).to_string().contains("BadSignature"));
+        assert!(
+            ClientWarning::InvalidActiveRange
+                .to_string()
+                .contains("flash allowed")
+        );
         assert!(ClientError::Remote(99).to_string().contains("unknown"));
-        assert!(ClientError::InvalidConfig("x".into())
-            .to_string()
-            .contains('x'));
-        assert!(ClientError::SignatureMissing
-            .to_string()
-            .contains("signature"));
+        assert!(
+            ClientError::InvalidConfig("x".into())
+                .to_string()
+                .contains('x')
+        );
+        assert!(
+            ClientError::SignatureMissing
+                .to_string()
+                .contains("signature")
+        );
         let e = ClientError::UnexpectedPacket {
             expected: "Ack",
             received: "Data".into(),

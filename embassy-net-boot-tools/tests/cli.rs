@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{spawn_mock, test_fw, MockConfig};
+use common::{MockConfig, spawn_mock, test_fw};
 
 /// Path of the runner binary, provided by cargo for integration tests.
 const BIN: &str = env!("CARGO_BIN_EXE_cargo-bl-net");
@@ -117,7 +117,10 @@ fn cli_flash_with_args_addr_port() {
     assert!(!stdout.contains("ota-log-0"), "old log displayed: {stdout}");
     let outcome = mock.join();
     assert!(outcome.fin_ok);
-    assert_eq!(outcome.received, fw, "intact firmware received by the board");
+    assert_eq!(
+        outcome.received, fw,
+        "intact firmware received by the board"
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -151,7 +154,10 @@ fn cli_flash_recovers_when_final_ack_is_lost() {
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stderr.contains("Final Fin ACK not received"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Final Fin ACK not received"),
+        "stderr: {stderr}"
+    );
     assert!(stdout.contains("boot validated"), "stdout: {stdout}");
     let outcome = mock.join();
     assert!(outcome.fin_ok);
@@ -298,10 +304,7 @@ fn cli_flash_displays_non_fatal_active_range_warning() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        stdout.contains("Board warning"),
-        "stdout: {stdout}"
-    );
+    assert!(stdout.contains("Board warning"), "stdout: {stdout}");
     assert!(stdout.contains("flash allowed"), "stdout: {stdout}");
     assert!(stdout.contains("flash OK"), "stdout: {stdout}");
     let outcome = mock.join();
@@ -368,18 +371,15 @@ fn cli_flash_same_firmware_with_log_reads_active_without_flashing() {
     drop(child);
     reader.join().expect("join reader");
 
-    assert!(output.contains("Firmware already active"), "stdout: {output}");
     assert!(
-        output.contains("Active firmware logs"),
+        output.contains("Firmware already active"),
         "stdout: {output}"
     );
+    assert!(output.contains("Active firmware logs"), "stdout: {output}");
     let outcome = mock.join();
     assert!(outcome.same_firmware);
     assert!(outcome.logs_opened);
-    assert!(
-        outcome.received.is_empty(),
-        "no Data must be sent"
-    );
+    assert!(outcome.received.is_empty(), "no Data must be sent");
     assert!(!outcome.fin_ok);
     assert!(!outcome.validated, "no Validate after a refusal");
     let _ = std::fs::remove_file(&path);
@@ -428,4 +428,113 @@ fn cli_validate_with_mock() {
     );
     let outcome = mock.join();
     assert!(outcome.validated);
+}
+
+#[test]
+fn cli_restart_insecure_end_to_end() {
+    // End-to-end restart via the binary against a non-secure mock.
+    let mock = spawn_mock(MockConfig {
+        restart_insecure: true,
+        ..Default::default()
+    });
+    let out = Command::new(BIN)
+        .args([
+            "restart",
+            "--addr",
+            "127.0.0.1",
+            "--port",
+            &mock.addr.port().to_string(),
+            "--timeout-ms",
+            "300",
+            "--retries",
+            "3",
+        ])
+        .env_remove("ota_adresse")
+        .env_remove("OTA_ADRESSE")
+        .output()
+        .expect("run");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Restart authorized"), "stdout: {stdout}");
+    let out = mock.join();
+    assert!(out.restart_ok);
+    assert!(out.restart_ack_received);
+}
+
+#[test]
+fn cli_restart_secure_with_key_end_to_end() {
+    // End-to-end authenticated restart: the key is passed explicitly.
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        ..Default::default()
+    });
+    let key_hex = embassy_net_boot_tools::sign::signing_key_to_hex(&kp.signing_key);
+    let out = Command::new(BIN)
+        .args([
+            "restart",
+            "--addr",
+            "127.0.0.1",
+            "--port",
+            &mock.addr.port().to_string(),
+            "--key",
+            &key_hex,
+            "--timeout-ms",
+            "300",
+            "--retries",
+            "3",
+        ])
+        .env_remove("ota_adresse")
+        .env_remove("OTA_ADRESSE")
+        .output()
+        .expect("run");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Restart authenticated"), "stdout: {stdout}");
+    let out = mock.join();
+    assert!(out.restart_ok);
+    assert!(out.restart_ack_received);
+}
+
+#[test]
+fn cli_restart_secure_without_key_fails_cleanly() {
+    // Secure mock, no key anywhere (empty cwd): explicit failure, no panic.
+    let kp = embassy_net_boot_tools::sign::generate_keypair();
+    let mock = spawn_mock(MockConfig {
+        restart_public_key: Some(kp.verifying_key.to_bytes()),
+        ..Default::default()
+    });
+    let dir =
+        std::env::temp_dir().join(format!("cargo-bl-net-restart-nokey-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let out = Command::new(BIN)
+        .args([
+            "restart",
+            "--addr",
+            "127.0.0.1",
+            "--port",
+            &mock.addr.port().to_string(),
+            "--timeout-ms",
+            "300",
+            "--retries",
+            "2",
+        ])
+        .current_dir(&dir)
+        .env_remove("ota_adresse")
+        .env_remove("OTA_ADRESSE")
+        .output()
+        .expect("run");
+    assert!(!out.status.success(), "command must fail without a key");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("signature"), "stderr: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = mock.join();
 }

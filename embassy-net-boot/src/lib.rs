@@ -11,7 +11,14 @@
 //! # Features
 //! - `ota`: firmware update via `embassy-boot`;
 //! - `udp-log`: `defmt` logs over UDP;
-//! - `secure`: Ed25519 firmware verification;
+//! - `secure`: Ed25519 firmware verification, and challenge-response
+//!   authentication of the remote restart command (anti-replay by boot seed
+//!   provided at construction + embassy-time monotonic clock, RAM only — see
+//!   [`restart`]);
+//! - `device-id`: device identifier verified in every session-opening
+//!   request (`SessionLogs`, `SessionOta`, `RestartRequest` carry it in
+//!   their payload; a mismatch is refused with `Error::BadState`), provided
+//!   at construction.
 //! - `check`: optional comparison of the candidate with the ACTIVE image
 //!   before any `Data`. This feature requires `ota` and the linker symbols
 //!   `__BL_NET_START` (absolute XIP address) and `__BL_NET_LEN` (length in
@@ -32,6 +39,8 @@ pub mod error;
 #[cfg(feature = "udp-log")]
 pub mod logger;
 pub mod protocol;
+#[cfg(feature = "secure")]
+pub mod restart;
 #[cfg(any(feature = "ota", feature = "udp-log"))]
 pub mod server;
 #[cfg(feature = "ota")]

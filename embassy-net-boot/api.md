@@ -48,6 +48,18 @@ pub const CANDIDATE_PAYLOAD_SIZE: usize = 8; // size u32 LE + CRC u32 LE
 pub fn firmware_content_len(data: &[u8]) -> usize; // truncates trailing 0xFF
 pub fn encode_candidate(firmware_len: u32, firmware_crc: u32) -> [u8; 8];
 pub fn decode_candidate(payload: &[u8]) -> Option<(u32, u32)>;
+
+// Restart command (challenge-response, see "Restart" section)
+pub const RESTART_CHALLENGE_SIZE: usize = 32;   // challenge payload size
+pub const RESTART_SIGNATURE_SIZE: usize = 64;   // Ed25519 signature size
+pub const MAX_DEVICE_ID_LEN: usize = 16;        // max device id length
+pub const RESTART_COMMAND_TYPE: u8 = 0x50;      // command type in signed message
+pub const RESTART_MESSAGE_MAX: usize = 32 + 1; // challenge || type (no device id bound)
+pub const RESTART_CHALLENGE_TIMEOUT_MS: u32 = 5000;  // challenge validity window
+pub const RESTART_ACK_TIMEOUT_MS: u32 = 2000;   // max wait for the PC step-5 Ack
+pub const RESTART_CHALLENGE_MIN_INTERVAL_MS: u32 = 1000; // challenge rate limit
+pub fn encode_restart_signature_message<'a>(out: &'a mut [u8],
+    challenge: &[u8; 32], command_type: u8) -> Option<&'a [u8]>;
 ```
 
 The protocol remains in **version 1**. For a flash, the PC always sends in
@@ -83,8 +95,8 @@ An OTA packet (`Data`) carries a firmware chunk of **1024 bytes max**
 
 ```text
 pub enum PacketType {
-    SessionLogs = 0x01,  // PC → board: open log session
-    SessionOta  = 0x02,  // PC → board: OTA candidate (8 B) or probe (empty)
+    SessionLogs = 0x01,  // PC → board: open log session (payload = device id with `device-id`)
+    SessionOta  = 0x02,  // PC → board: OTA candidate (8 B) or probe (empty); `device-id` trails the id
     Ack         = 0x10,  // generic acknowledgement / initial OTA ACK (empty payload)
     Ok          = 0x11,  // emitted after flash write of a chunk (pacing)
     Error       = 0x12,  // payload = expected seq (u32 LE) or error code (u32 LE)
@@ -94,6 +106,9 @@ pub enum PacketType {
     Log         = 0x30,  // serialized defmt frame, not acknowledged, numbered
     Keepalive   = 0x40,  // PC → board, every 1 s
     Validate    = 0x41,  // PC → board after post-OTA restart: confirms boot
+    RestartRequest   = 0x50, // PC → board: restart request (payload = device id with `device-id`)
+    RestartChallenge = 0x51, // board → PC: 32-byte challenge (secure mode)
+    RestartSignature = 0x52, // PC → board: 64-byte Ed25519 signature (secure mode)
 }
 ```
 
@@ -144,9 +159,10 @@ pub enum Error {
     FlashOther,        // flash controller specific error
     SameFirmware,      // candidate identical to ACTIVE: refusal before any write
     InvalidActiveRange,// invalid __BL_NET_START/__BL_NET_LEN range: fail-open warning
+    BadSignature,      // invalid Ed25519 signature of the restart challenge-response
 }
 impl Error {
-    pub fn code(self) -> u32;  // stable code 1..=14 for Error packet
+    pub fn code(self) -> u32;  // stable code 1..=15 for Error packet
 }
 ```
 
@@ -202,6 +218,7 @@ impl ConnectionState {
 pub enum RunExit {
     OtaCompleted,       // OTA completed, swap marked — restart the SoC
     BootNotValidated,   // no Validate received within delay — restart for rollback
+    RestartRequested,   // restart command authorized — restart the SoC (watchdog/reset)
 }
 
 pub trait OtaDriver {
@@ -216,10 +233,23 @@ pub trait OtaDriver {
 pub struct NetBootServer<'a, const PORT: u16 = 4242> { /* ... */ }
 impl<'a, const PORT: u16> NetBootServer<'a, PORT>
 {
-    #[cfg(not(feature = "secure"))]
+    #[cfg(all(not(feature = "secure"), not(feature = "device-id")))]
     pub fn new(socket: UdpSocket<'a>) -> Self;
-    #[cfg(feature = "secure")]
-    pub fn new(socket: UdpSocket<'a>, pub_key: &'a [u8; 32]) -> Self;
+    #[cfg(all(feature = "secure", not(feature = "device-id")))]
+    pub fn new(socket: UdpSocket<'a>, pub_key: &'a [u8; 32], boot_seed: [u8; 32]) -> Self;
+    #[cfg(all(not(feature = "secure"), feature = "device-id"))]
+    pub fn new<const N: usize>(socket: UdpSocket<'a>, device_id: &'a [u8; N]) -> Self;
+    #[cfg(all(feature = "secure", feature = "device-id"))]
+    pub fn new<const N: usize>(socket: UdpSocket<'a>, pub_key: &'a [u8; 32], boot_seed: [u8; 32],
+               device_id: &'a [u8; N]) -> Self;
+    // pub_key: Ed25519 public key compiled into the firmware (secure).
+    // boot_seed: 32 bytes drawn once at boot from the hardware TRNG (secure,
+    //   mandatory — anti-replay seed of the restart challenge).
+    // device_id: device identifier verified in every session-opening request
+    //   (device-id, mandatory). The array length N is checked STATICALLY at
+    //   compile time: N must be in 1..=MAX_DEVICE_ID_LEN = 16, otherwise
+    //   compilation fails (const assertion E0080) — fail-closed, no error
+    //   return.
 
     pub fn port() -> u16;
     pub fn chunk_size() -> u16;       // protocol::CHUNK_SIZE (1024)
@@ -240,9 +270,12 @@ impl<'a, const PORT: u16> NetBootServer<'a, PORT>
     /// Permanent listening loop. One connection at a time, but log and OTA
     /// sessions of the same client are independent. After a swap, calls
     /// `mark_booted` if a Validate frame is accepted. Returns
-    /// RunExit::OtaCompleted after an accepted FIN, or
+    /// RunExit::OtaCompleted after an accepted FIN,
     /// RunExit::BootNotValidated if no Validate frame is received within
-    /// VALIDATE_TIMEOUT_MS after a pending swap.
+    /// VALIDATE_TIMEOUT_MS after a pending swap, or
+    /// RunExit::RestartRequested after an authorized restart command (the
+    /// step-5 Ack wait is bounded by RESTART_ACK_TIMEOUT_MS: the loop exits
+    /// even without it).
     pub async fn run<D: OtaDriver>(&mut self, updater: &mut D) -> RunExit;
 }
 ```
@@ -252,6 +285,82 @@ the XIP slice is built in the crate from `__BL_NET_START` (absolute address)
 and `__BL_NET_LEN` (length in bytes, not end address). The useful length is
 determined by walking up this zone in blocks and truncating trailing `0xFF`;
 the new firmware size is not used to bound this read.
+
+## Restart (remote reset command, all modes; challenge-response with `secure`)
+
+The restart command reuses the same UDP socket, frame format, and dispatch as
+the existing protocol (no parallel channel, no dedicated port).
+
+```text
+// `restart` module (`secure` feature)
+pub fn derive_challenge(seed: &[u8; 32], counter: u32) -> [u8; 32];
+pub fn verify_restart_signature(public_key: &[u8; 32], challenge: &[u8; 32],
+                                command_type: u8, signature: &[u8; 64]) -> bool;
+```
+
+Flow (6 steps):
+
+1. PC → board: `RestartRequest` (empty payload).
+2. With `secure`, board → PC: `RestartChallenge` (32-byte challenge).
+   Without `secure` (trusted network), the board skips to step 4 and
+   authorizes the restart directly with `Ok` — the existing behavior is
+   unchanged when the secure mode is disabled.
+3. PC → board: `RestartSignature` (64-byte Ed25519 signature of the SHA-512
+   digest of `challenge || RESTART_COMMAND_TYPE`, encoded by
+   `encode_restart_signature_message`). Binding the command type prevents
+   replaying a signature captured for another command. The device identifier
+   is **not** bound into the signature: with the `device-id` feature it is
+   enforced by the payload check of step 1 (before the challenge); without
+   the feature a client presenting an identifier is still accepted.
+4. Board → PC: `Ok` if the signature is valid (verified with the public key
+   compiled into the bootloader), otherwise `Error` (error-code form, e.g.
+   `BadSignature` code 15). On failure: no restart, the attempt is logged
+   (defmt feature).
+5. PC → board: `Ack` carrying the `Ok` seq. This step only guarantees that
+   the acknowledgement was drained by the network stack before the reset. If
+   the `Ack` does not arrive within `RESTART_ACK_TIMEOUT_MS` (2 s), the board
+   restarts anyway: the authentication already succeeded.
+6. `run` returns `RunExit::RestartRequested`: the caller restarts the SoC
+   (watchdog or system reset).
+
+Anti-replay without any flash write (state in RAM only):
+
+- **Boot seed**: drawn **once** at boot by the application from the hardware
+  TRNG (or a documented alternative entropy source) and provided as a
+  **mandatory `NetBootServer::new` parameter** (`secure` feature). The RNG is
+  never solicited per challenge.
+- **Monotonic counter**: the **embassy-time monotonic clock**
+  (`embassy_time::Instant::now()`, fed to the server as `now_ms` by the
+  `run()` loop) — not an operation counter. The rate limit below guarantees
+  two challenges derive from distinct clock values (uniqueness within a
+  session).
+- **Challenge** = `SHA-512(seed || now_ms)[..32]` (`derive_challenge`, via
+  `salty` — no additional dependency). A new seed at each boot makes
+  challenges non-reproducible across boots.
+- Each challenge is **single-use** (consumed by any signature attempt) and
+  short-lived (`RESTART_CHALLENGE_TIMEOUT_MS` = 5 s).
+- **Rate limiting**: at most one challenge per
+  `RESTART_CHALLENGE_MIN_INTERVAL_MS` (1 s); further requests are silently
+  dropped.
+
+### Device identifier (`device-id` feature)
+
+Provided as a **mandatory `NetBootServer::new` parameter** (at most
+`MAX_DEVICE_ID_LEN` = 16 bytes), the identifier is verified in **every
+session-opening request**:
+
+- `SessionLogs` and `RestartRequest` carry it as their whole payload;
+- `SessionOta` carries `[candidate (8 bytes, optional)] || device_id` (the
+  firmware knows its own identifier length, so the split is unambiguous);
+- with `secure`, it is also bound in the restart signed message
+  (`challenge || RESTART_COMMAND_TYPE || device_id`).
+
+A request whose identifier is absent or different is refused with
+`Error::BadState` (error-code form) before any state change. Intra-session
+frames (`Data`, `Fin`, `Keepalive`, `Validate`) are not checked: they inherit
+the session opened by an identifier-verified request. The PC tool sends the
+identifier with `--device-id <hex>` on `flash`, `logs`, `validate`, and
+`restart`.
 
 ## Update (NOR flash, `ota` feature)
 
@@ -337,9 +446,16 @@ impl defmt::Logger for GlobalLogger { /* ... */ }
   `ota` combination is refused at compile time. Without `check`, the candidate
   payload is ignored and the initial behavior is preserved.
 - `udp-log` (default): `defmt` logs sent as numbered UDP to the client.
+- `device-id` (optional, disabled by default): device identifier provided at
+  construction (`NetBootServer::new`) and verified in every session-opening
+  request (`SessionLogs`, `SessionOta`, `RestartRequest` carry it in their
+  payload; a mismatch is refused with `Error::BadState`). Independent of
+  `secure`. See "Device identifier" in the Restart section.
 - `defmt` (optional): internal logs of the crate itself.
 - `secure` (optional, **enabled by default**): Ed25519 signature verification
-  of the firmware's SHA-512 digest before validation, via `ed25519-salty` used
+  of the firmware's SHA-512 digest before validation, and challenge-response
+  authentication of the remote restart command (see "Restart"; boot seed is a
+  mandatory `NetBootServer::new` parameter), via `ed25519-salty` used
   directly by `FirmwareUpdater::mark_valid_secure` (DFU re-read page by page —
   generic const `VERIFY_READ`, typically the flash read page — then
   `mark_updated` of embassy-boot; the `_verify` feature of embassy-boot is not

@@ -21,6 +21,12 @@ ota = ["dep:embassy-futures"]
 # Requires ota and the __BL_NET_START/__BL_NET_LEN symbols in the firmware's
 # memory.x.
 check = []
+# Device identifier: provided at construction (NetBootServer::new) and
+# verified in every session-opening request (SessionLogs, SessionOta,
+# RestartRequest carry it in their payload; a mismatch is refused with
+# Error::BadState). Intra-session frames (Data, Fin, Keepalive, Validate)
+# inherit the verified session. Independent of `secure`.
+device-id = []
 # defmt logs sent as numbered UDP (without ACK) to the client
 udp-log = ["dep:defmt"]
 # Internal logs of the crate itself (defmt)

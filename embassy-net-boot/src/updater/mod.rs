@@ -273,7 +273,11 @@ impl<'d, DFU: NorFlash, STATE: NorFlash, const VERIFY_READ: usize>
             Err(embassy_boot::FirmwareUpdaterError::Flash(
                 embedded_storage_async::nor_flash::NorFlashErrorKind::OutOfBounds,
             )) => {
-                let _ = self.inner.prepare_update().await.map_err(|_| Error::Flash)?;
+                let _ = self
+                    .inner
+                    .prepare_update()
+                    .await
+                    .map_err(|_| Error::Flash)?;
                 Ok(())
             }
             Err(_) => Err(Error::Flash),
@@ -349,10 +353,7 @@ impl<'d, DFU: NorFlash, STATE: NorFlash, const VERIFY_READ: usize>
     /// confirmation (validation) before `mark_booted` — embassy-boot
     /// `State::Swap` state.
     pub async fn swap_pending(&mut self) -> bool {
-        matches!(
-            self.inner.get_state().await,
-            Ok(embassy_boot::State::Swap)
-        )
+        matches!(self.inner.get_state().await, Ok(embassy_boot::State::Swap))
     }
 
     /// Confirm the boot of the new firmware and disarm rollback.
@@ -419,7 +420,11 @@ impl<'d, DFU: NorFlash, STATE: NorFlash, const VERIFY_READ: usize>
         // Bootloader state first (`verify_booted` behavior): a swap awaiting
         // validation forbids any new update.
         match self.inner.get_state().await {
-            Ok(embassy_boot::State::Boot | embassy_boot::State::DfuDetach | embassy_boot::State::Revert) => {}
+            Ok(
+                embassy_boot::State::Boot
+                | embassy_boot::State::DfuDetach
+                | embassy_boot::State::Revert,
+            ) => {}
             Ok(embassy_boot::State::Swap) => return Err(Error::BadState),
             Err(e) => return Err(map_secure_update_error(e)),
         }
@@ -460,7 +465,10 @@ impl<'d, DFU: NorFlash, STATE: NorFlash, const VERIFY_READ: usize>
         let pk = salty::PublicKey::try_from(public_key).map_err(|_| Error::BadCrc)?;
         let sig = salty::Signature::from(signature);
         pk.verify(&message, &sig).map_err(|_| Error::BadCrc)?;
-        self.inner.mark_updated().await.map_err(map_secure_update_error)
+        self.inner
+            .mark_updated()
+            .await
+            .map_err(map_secure_update_error)
     }
 }
 
@@ -730,7 +738,10 @@ mod tests {
                 ));
             }
             // NOR semantics: programming can only clear bits (1 -> 0).
-            for (dst, src) in s.data[start..start + bytes.len()].iter_mut().zip(bytes.iter()) {
+            for (dst, src) in s.data[start..start + bytes.len()]
+                .iter_mut()
+                .zip(bytes.iter())
+            {
                 *dst &= *src;
             }
             Ok(())
@@ -742,7 +753,10 @@ mod tests {
     fn make_nor_updater<'a>(
         dfu: &NorMockFlash,
         aligned: &'a mut [u8],
-    ) -> (FirmwareUpdater<'a, NorMockFlash, NorMockFlash, 4>, NorMockFlash) {
+    ) -> (
+        FirmwareUpdater<'a, NorMockFlash, NorMockFlash, 4>,
+        NorMockFlash,
+    ) {
         let config = FirmwareUpdaterConfig {
             dfu: dfu.clone(),
             state: NorMockFlash::new(256),
@@ -844,10 +858,7 @@ mod tests {
         block_on(u.write_chunk(&a, crc32fast::hash(&a))).expect("write A");
         u.reset();
         // Session 2: chunk rejected before any flash write.
-        assert_eq!(
-            block_on(u.write_chunk(&b, 0xDEADBEEF)),
-            Err(Error::BadCrc)
-        );
+        assert_eq!(block_on(u.write_chunk(&b, 0xDEADBEEF)), Err(Error::BadCrc));
         u.reset();
         // Session 3: the forced re-erase must still happen.
         block_on(u.write_chunk(&b, crc32fast::hash(&b))).expect("write B");
@@ -930,12 +941,9 @@ mod tests {
         // Embassy-boot stores the pending-swap marker as 0xF0.
         let config = FirmwareUpdaterConfig {
             dfu: MockFlash::new(),
-            state: MockFlash {
-                data: [0xF0; 1024],
-            },
+            state: MockFlash { data: [0xF0; 1024] },
         };
-        let mut updater: FirmwareUpdater<'_, _, _, 4> =
-            FirmwareUpdater::new(config, &mut aligned);
+        let mut updater: FirmwareUpdater<'_, _, _, 4> = FirmwareUpdater::new(config, &mut aligned);
         assert!(block_on(updater.swap_pending()));
         assert!(block_on(updater.mark_booted()).is_ok());
         assert!(!block_on(updater.swap_pending()));
@@ -948,12 +956,9 @@ mod tests {
         let mut aligned = [0u8; 4]; // size = max(WRITE_SIZE, READ_SIZE) of the mock, required by embassy-boot
         let config = FirmwareUpdaterConfig {
             dfu: MockFlash::new(),
-            state: MockFlash {
-                data: [0xF0; 1024],
-            },
+            state: MockFlash { data: [0xF0; 1024] },
         };
-        let mut updater: FirmwareUpdater<'_, _, _, 4> =
-            FirmwareUpdater::new(config, &mut aligned);
+        let mut updater: FirmwareUpdater<'_, _, _, 4> = FirmwareUpdater::new(config, &mut aligned);
         let result = block_on(updater.mark_valid_secure(&[0x01; 32], &[0; 64]));
         assert_eq!(result, Err(Error::BadState));
     }
@@ -1041,8 +1046,7 @@ mod tests {
             dfu: StrictFlash { data: [0xFF; 1024] },
             state: MockFlash::new(),
         };
-        let mut updater: FirmwareUpdater<'_, _, _, 4> =
-            FirmwareUpdater::new(config, &mut aligned);
+        let mut updater: FirmwareUpdater<'_, _, _, 4> = FirmwareUpdater::new(config, &mut aligned);
         // 21 bytes: 1-byte tail, rounded to 4 for the last read.
         let data = [0xAAu8; 21];
         let crc = crc32fast::hash(&data);
